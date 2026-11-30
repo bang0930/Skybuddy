@@ -3,7 +3,7 @@
 import asyncio
 import time
 
-from conftest import plan
+from conftest import plan, scenario
 from fastmcp import Client
 from test_mission_service import wait_for_completion
 
@@ -83,6 +83,55 @@ def test_unknown_mission_is_a_tool_error(service) -> None:
     result = run(call())
     assert result.is_error
     assert "mission-404" in result.content[0].text
+
+
+def _call(service, tool: str, args: dict):
+    async def call():
+        async with Client(create_mcp_server(service)) as client:
+            return await client.call_tool(tool, args, raise_on_error=False)
+
+    return run(call())
+
+
+def test_mission_id_is_optional_for_context_and_status(service) -> None:
+    async def list_tools():
+        async with Client(create_mcp_server(service)) as client:
+            return {tool.name: tool.inputSchema for tool in await client.list_tools()}
+
+    schemas = run(list_tools())
+
+    for name in ("get_mission_context", "get_mission_status"):
+        assert "mission_id" in schemas[name]["properties"]
+        assert "mission_id" not in schemas[name].get("required", [])
+
+
+def test_omitted_mission_id_uses_the_only_mission(service) -> None:
+    # #56: the LLM skips the list_missions round when there is nothing to choose.
+    context = _call(service, "get_mission_context", {})
+    status = _call(service, "get_mission_status", {})
+
+    assert not context.is_error
+    assert context.data["mission_id"] == "mission-001"
+    assert not status.is_error
+    assert status.data["mission_id"] == "mission-001"
+
+
+def test_explicit_mission_id_still_works(service) -> None:
+    result = _call(service, "get_mission_context", {"mission_id": "mission-001"})
+
+    assert not result.is_error
+    assert result.data["mission_id"] == "mission-001"
+
+
+def test_omitted_mission_id_with_several_missions_lists_them(service) -> None:
+    service.scenarios["mission-002"] = scenario(mission_id="mission-002")
+
+    for tool in ("get_mission_context", "get_mission_status"):
+        result = _call(service, tool, {})
+
+        assert result.is_error
+        message = result.content[0].text
+        assert "mission-001" in message and "mission-002" in message
 
 
 def test_server_fills_generated_at_when_omitted(service, event_log) -> None:
