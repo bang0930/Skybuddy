@@ -116,17 +116,20 @@ def create_mcp_server(service: MissionService) -> FastMCP:
     mcp = FastMCP("skybuddy-middleware")
 
     @mcp.tool()
-    def get_mission_context(mission_id: str) -> dict:
+    def get_mission_context(mission_id: str | None = None) -> dict:
         """현재 임무에 사용할 수 있는 드론 상태와 탐색 구역을 조회합니다.
 
-        계획을 제출하기 전에 반드시 먼저 호출하세요. submit_mission_plan의 drone_id와
-        area_id는 이 결과에 있는 값만 사용할 수 있습니다. status가 available이고
+        계획을 제출하기 전에 반드시 먼저 호출하세요. submit_mission_plan의 mission_id,
+        drone_id, area_id는 이 결과에 있는 값만 사용할 수 있습니다. status가 available이고
         connection_status가 connected인 드론만 배정할 수 있습니다.
 
         Args:
-            mission_id: 임무 식별자 (예: "mission-001")
+            mission_id: 임무 식별자 (예: "mission-001"). 사용자가 임무를 말하지 않았으면
+                생략하세요. 불러온 임무가 하나면 그 임무를 조회합니다. 임무가 여러 개면
+                오류와 함께 임무 목록이 오므로, list_missions로 확인하거나 사용자에게 물어보세요.
         """
         try:
+            mission_id = service.resolve_mission_id(mission_id)
             return service.mission_context(mission_id).model_dump(mode="json")
         except UnknownMissionError as exc:
             raise ToolError(str(exc.args[0])) from None
@@ -163,7 +166,7 @@ def create_mcp_server(service: MissionService) -> FastMCP:
         return service.submit_plan(raw_plan).model_dump(mode="json")
 
     @mcp.tool()
-    def get_mission_status(mission_id: str) -> dict:
+    def get_mission_status(mission_id: str | None = None) -> dict:
         """임무 진행 상황을 조회합니다.
 
         state는 idle(계획 없음), running(비행 중), succeeded(모든 작업 완료),
@@ -171,9 +174,11 @@ def create_mcp_server(service: MissionService) -> FastMCP:
         상태 이력이 들어 있습니다.
 
         Args:
-            mission_id: 임무 식별자
+            mission_id: 임무 식별자. 사용자가 임무를 말하지 않았으면 생략하세요. 불러온
+                임무가 하나면 그 임무를 조회하고, 여러 개면 오류와 함께 임무 목록이 옵니다.
         """
         try:
+            mission_id = service.resolve_mission_id(mission_id)
             return service.mission_status(mission_id).model_dump(mode="json")
         except UnknownMissionError as exc:
             raise ToolError(str(exc.args[0])) from None
@@ -182,8 +187,9 @@ def create_mcp_server(service: MissionService) -> FastMCP:
     def list_missions() -> dict:
         """서버에 불러온 임무 목록을 조회합니다.
 
-        사용자가 임무 ID를 말하지 않았으면 가장 먼저 호출하세요. 다른 도구의
-        mission_id에는 이 목록에 있는 값만 사용할 수 있습니다. 임무가 여러 개이고
+        임무가 하나면 이 도구를 부르지 않고 get_mission_context를 mission_id 없이 불러도
+        됩니다. 임무가 여러 개라서 다른 도구가 mission_id를 요구할 때 호출하세요. 다른
+        도구의 mission_id에는 이 목록에 있는 값만 사용할 수 있습니다. 임무가 여러 개이고
         어느 것인지 분명하지 않다면 임의로 고르지 말고 사용자에게 물어보세요.
         """
         return {

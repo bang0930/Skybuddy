@@ -30,6 +30,9 @@ class Decision:
     # 같은 provider의 continue_with_results()만 해석하는 불투명한 상태
     # (예: Gemini는 대화 히스토리 Content 객체 누적, Claude는 assistant 메시지 블록 누적 등)
     provider_state: Any = None
+    # 이 판단 한 번에 쓴 토큰 수 (input_tokens, output_tokens, thinking_tokens 중 provider가 아는 것만).
+    # 응답시간 측정 기록(timings)에 그대로 붙는다.
+    usage: dict[str, int] = field(default_factory=dict)
 
     @property
     def is_final(self) -> bool:

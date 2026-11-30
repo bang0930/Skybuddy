@@ -269,6 +269,21 @@ class MissionService:
             )
         return running
 
+    def resolve_mission_id(self, mission_id: str | None) -> str:
+        """Return the mission a tool call refers to; an omitted id means the only mission.
+
+        Without this the LLM spends a whole round on ``list_missions`` just to learn the
+        id of the single loaded mission (#56). With several missions it must name one.
+        """
+        if mission_id:
+            return mission_id
+        if len(self.scenarios) == 1:
+            return next(iter(self.scenarios))
+        raise UnknownMissionError(
+            "mission_id is required because several missions are loaded; "
+            f"use one of {sorted(self.scenarios)}"
+        )
+
     def _scenario(self, mission_id: str) -> MissionScenario:
         try:
             return self.scenarios[mission_id]

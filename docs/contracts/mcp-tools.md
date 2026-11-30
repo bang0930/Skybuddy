@@ -77,10 +77,10 @@ Dispatcher 스레드는 프로세스와 함께 끝나므로 남은 드론은 마
 | 도구 | 입력 | 결과 |
 |---|---|---|
 | `list_missions` | 없음 | `missions[]` (`mission_id`, `instruction`, `area_ids`) |
-| `get_mission_context` | `mission_id` | `MissionContext` |
+| `get_mission_context` | 선택 `mission_id` | `MissionContext` |
 | `split_search_area` | `mission_id`, `area_id`, 선택 `n_pieces`(2~10, 기본 2) | `status`(`split`/`rejected`), `areas[]`(`area_id`, `center`) 또는 `errors` |
 | `submit_mission_plan` | `mission_id`, `assignments[]`, 선택 `generated_at` | `PlanSubmissionResult` |
-| `get_mission_status` | `mission_id` | `MissionStatusReport` |
+| `get_mission_status` | 선택 `mission_id` | `MissionStatusReport` |
 
 - `assignments`의 각 항목은 `drone_id`, `area_id`, 선택적 `priority(1~100)`입니다. LLM은
   좌표나 비행 명령을 만들지 않습니다.
@@ -91,9 +91,12 @@ Dispatcher 스레드는 프로세스와 함께 끝나므로 남은 드론은 마
 - 계획이 계약·검증을 통과하지 못하면 도구 오류가 아니라 `status="rejected"`와 `errors`를
   반환합니다. 오케스트레이터는 오류 내용을 보고 계획을 고쳐 다시 제출할 수 있습니다.
 - 로드되지 않은 `mission_id`로 context·status를 조회하거나 구역 분할을 요청하면 MCP 도구 오류를 반환합니다.
+- `get_mission_context`와 `get_mission_status`는 `mission_id`를 생략할 수 있습니다. 불러온 임무가
+  하나면 그 임무를 조회하고, 여러 개면 임무 목록을 담은 MCP 도구 오류를 반환합니다. 임무가 하나일 때
+  `list_missions`를 부르는 LLM 호출 한 번을 줄이기 위해서입니다(#56).
 - `list_missions`는 `config/scenarios/*.json`에서 불러온 임무를 모두 돌려줍니다. 오케스트레이터는
-  사용자가 임무 ID를 말하지 않으면 이 도구로 먼저 확인하고, 임무가 여러 개이고 어느 것인지
-  분명하지 않으면 계획을 제출하지 않고 사용자에게 되묻습니다.
+  사용자가 임무 ID를 말하지 않으면 `mission_id` 없이 context·status를 조회하고, 임무가 여러 개라서
+  거절되면 이 도구로 확인합니다. 어느 임무인지 분명하지 않으면 계획을 제출하지 않고 사용자에게 되묻습니다.
 
 ### 검증 오류 코드
 
