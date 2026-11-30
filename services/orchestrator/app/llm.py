@@ -12,7 +12,8 @@ True가 될 때까지 "실행 -> continue_with_results로 재판단"을 반복�
 """
 
 import os
-from contextlib import asynccontextmanager
+import time
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
@@ -20,6 +21,7 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 from app.providers import get_provider
+from app.providers.base import LLMProvider
 
 # repo root: services/orchestrator/app/llm.py -> ../../../
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -52,35 +54,103 @@ async def _connect():
             yield read, write
 
 
+def _ms_since(start: float) -> int:
+    return round((time.perf_counter() - start) * 1000)
+
+
+class Timings:
+    """요청 하나의 단계별 소요 시간(ms)과 LLM 토큰 수를 모은다.
+
+    응답시간이 어디에 쓰이는지 보려고 둔다(#56). 단계 이름은 provider, mcp_connect,
+    list_tools, llm#1·llm#2·..., tool:<도구 이름>이다.
+    """
+
+    def __init__(self) -> None:
+        self._start = time.perf_counter()
+        self.steps: list[dict] = []
+
+    def record(self, step: str, start: float, **extra) -> dict:
+        entry = {"step": step, "ms": _ms_since(start), **extra}
+        self.steps.append(entry)
+        return entry
+
+    @contextmanager
+    def span(self, step: str):
+        """with 블록의 소요 시간을 남긴다. 넘겨받은 dict에 넣은 값(토큰 수 등)도 함께 남는다."""
+        start = time.perf_counter()
+        extra: dict = {}
+        try:
+            yield extra
+        finally:
+            self.record(step, start, **extra)
+
+    def summary(self) -> dict:
+        llm = [s for s in self.steps if s["step"].startswith("llm#")]
+        tools = [s for s in self.steps if s["step"].startswith("tool:")]
+        return {
+            "total_ms": _ms_since(self._start),
+            "llm_calls": len(llm),
+            "llm_ms": sum(s["ms"] for s in llm),
+            "tool_ms": sum(s["ms"] for s in tools),
+            "input_tokens": sum(s.get("input_tokens", 0) for s in llm),
+            "output_tokens": sum(s.get("output_tokens", 0) for s in llm),
+            "thinking_tokens": sum(s.get("thinking_tokens", 0) for s in llm),
+            "tools": [s["step"].removeprefix("tool:") for s in tools],
+            "steps": self.steps,
+        }
+
+
 async def run_command(user_message: str) -> dict:
     """자연어 명령을 받아 MCP 서버의 실제 도구를 통해 LLM이 드론을 제어하게 합니다."""
-    provider = get_provider()
+    timings = Timings()
+    with timings.span("provider"):
+        provider = get_provider()
 
+    connect_start = time.perf_counter()
     async with _connect() as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            mcp_tools = (await session.list_tools()).tools
+            timings.record("mcp_connect", connect_start)
+            return await run_in_session(session, provider, user_message, timings)
 
-            decision = await provider.decide(user_message, mcp_tools)
 
-            rounds = 0
-            while not decision.is_final and rounds < _MAX_ROUNDS:
-                tool_results = []
-                for call in decision.tool_calls:
-                    tool_result = await session.call_tool(call.name, call.args)
-                    tool_results.append(
-                        "".join(part.text for part in tool_result.content if hasattr(part, "text"))
-                    )
+async def run_in_session(
+    session: ClientSession,
+    provider: LLMProvider,
+    user_message: str,
+    timings: Timings,
+) -> dict:
+    """접속이 끝난 MCP 세션에서 판단 -> 도구 실행 루프를 돈다.
 
-                decision = await provider.continue_with_results(mcp_tools, decision, tool_results)
-                rounds += 1
+    측정 스크립트(scripts/bench_command.py)가 미들웨어에 따로 접속한 뒤 이 함수를 부른다.
+    """
+    with timings.span("list_tools"):
+        mcp_tools = (await session.list_tools()).tools
 
-            if decision.is_final:
-                return {"result": decision.text}
+    with timings.span("llm#1") as usage:
+        decision = await provider.decide(user_message, mcp_tools)
+        usage.update(decision.usage)
 
-            return {
-                "result": (
-                    f"요청을 처리하는 데 {_MAX_ROUNDS}번의 시도로도 부족했습니다. "
-                    "명령을 더 구체적으로 나눠서 다시 시도해주세요."
-                )
-            }
+    rounds = 0
+    while not decision.is_final and rounds < _MAX_ROUNDS:
+        tool_results = []
+        for call in decision.tool_calls:
+            with timings.span(f"tool:{call.name}"):
+                tool_result = await session.call_tool(call.name, call.args)
+            tool_results.append(
+                "".join(part.text for part in tool_result.content if hasattr(part, "text"))
+            )
+
+        with timings.span(f"llm#{rounds + 2}") as usage:
+            decision = await provider.continue_with_results(mcp_tools, decision, tool_results)
+            usage.update(decision.usage)
+        rounds += 1
+
+    if decision.is_final:
+        text = decision.text
+    else:
+        text = (
+            f"요청을 처리하는 데 {_MAX_ROUNDS}번의 시도로도 부족했습니다. "
+            "명령을 더 구체적으로 나눠서 다시 시도해주세요."
+        )
+    return {"result": text, "timings": timings.summary()}

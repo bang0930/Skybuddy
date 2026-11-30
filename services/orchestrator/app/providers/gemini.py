@@ -76,10 +76,11 @@ class GeminiProvider(LLMProvider):
             ),
         )
 
+        usage = _usage(response)
         function_calls = response.function_calls
         if not function_calls:
             # 텍스트 파트가 하나도 없으면 .text는 None을 리턴하므로 폴백한다.
-            return Decision(text=response.text or "")
+            return Decision(text=response.text or "", usage=usage)
 
         model_content = response.candidates[0].content
         return Decision(
@@ -91,4 +92,18 @@ class GeminiProvider(LLMProvider):
                 "contents": [*contents, model_content],
                 "gemini_tools": gemini_tools,
             },
+            usage=usage,
         )
+
+
+def _usage(response: types.GenerateContentResponse) -> dict[str, int]:
+    """응답의 토큰 수. 생각(thinking) 토큰은 출력 토큰과 따로 센다."""
+    meta = response.usage_metadata
+    if meta is None:
+        return {}
+    counts = {
+        "input_tokens": meta.prompt_token_count,
+        "output_tokens": meta.candidates_token_count,
+        "thinking_tokens": meta.thoughts_token_count,
+    }
+    return {name: count for name, count in counts.items() if count is not None}
