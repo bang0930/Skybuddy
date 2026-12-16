@@ -7,7 +7,9 @@
     python3 fault.py battery drone-01 0 --drain 120               비행(시동 걸린 동안) 120초에 걸쳐 지금 값 -> 0%
     python3 fault.py battery drone-01 0 --drain 120 --from 60     60%에서 시작
     python3 fault.py battery drone-01 0 --from 40 --drain 140 --rtl-at 20
-                                                                  40%에서 줄다가 20%에서 기체 귀환(RTL)
+                                                                  40%에서 줄다가 20% 미만에서 기체 귀환(RTL)
+    python3 fault.py battery drone-01 35 --rtl-at 30              지금 잔량 35%. 기본 환경 모델(SKYBUDDY_SIM_MODEL=1)
+                                                                  이면 그 뒤로 분당 4% 씩 줄다가 30% 미만에서 귀환
     python3 fault.py battery drone-02 25                          지금부터 25%
     python3 fault.py battery drone-01 15 --ramp 60 --after-takeoff 20
                                                                    이륙 20초 뒤부터 시계로 60초 동안 -> 15%
@@ -15,6 +17,8 @@
   통신 악화·두절 (링크 품질 link_quality_pct 0~100 이 함께 바뀐다)
     python3 fault.py link drone-02 range --degraded-m 250 --down-m 330
                                                                    홈에서 멀어질수록 품질 하락 -> 악화 -> 두절
+    python3 fault.py link drone-02 range --degraded-m 275 --down-m 460 --rtl-below 30
+                                                                   품질 30% 미만이 3초 이어지면 끊기기 전에 기체 귀환
     python3 fault.py link drone-01 degraded                       샘플을 2초에 1개만 (connected 유지), 품질 20%
     python3 fault.py link drone-01 down --for 15                  15초 동안 두절 (샘플·명령 모두 끊김)
     두절이 5초 이어지면 실제 기체가 스스로 하는 failsafe(RTL)를 어댑터가 대신 보낸다.
@@ -48,7 +52,7 @@ sys.path.insert(0, APP_DIR)
 from fault_injection import (DEFAULT_DEGRADED_INTERVAL_S,  # noqa: E402
                              DEFAULT_DEGRADED_QUALITY, DEFAULT_FAILSAFE,
                              DEFAULT_FAILSAFE_AFTER_S, DEFAULT_RANGE_HYSTERESIS_M,
-                             FAILSAFE_MODES, KINDS, control_path, describe_params,
+                             FAILSAFE_MODES, KINDS, MODEL_LINK_RTL_HOLD_S, control_path, describe_params,
                              event_log_path, load_control, save_control, stream_log_path,
                              validate_entry)
 
@@ -207,6 +211,11 @@ def format_event(ev):
         where = (f", 홈에서 {ev['home_distance_m']}m" if ev.get("home_distance_m") is not None else "")
         detail = (f"배터리 {ev.get('pct')}% - 기체 배터리 failsafe 귀환(RTL)" + where if ev.get("sent")
                   else f"배터리 부족 귀환 못 보냄: {ev.get('reason')}")
+    elif event == "fault_link_low":
+        where = (f", 홈에서 {ev['home_distance_m']}m" if ev.get("home_distance_m") is not None else "")
+        detail = (f"링크 품질 {ev.get('pct')}% (기준 {ev.get('threshold_pct')}% 미만 {ev.get('hold_s')}초) - "
+                  f"끊기기 전에 기체 귀환(RTL)" + where if ev.get("sent")
+                  else f"통신 악화 귀환 못 보냄: {ev.get('reason')}")
     elif event == "fault_battery_empty":
         where = (f", 홈에서 {ev['home_distance_m']}m" if ev.get("home_distance_m") is not None else "")
         detail = ("배터리 0% - 그 자리 강제 착륙(LAND)" + where if ev.get("sent")
@@ -294,6 +303,8 @@ def cmd_link(args):
             params["center"] = None   # 어댑터가 처음 관측한 위치(홈)를 기준으로 쓴다
     if args.mode in ("down", "range"):
         params.update(failsafe=args.failsafe, failsafe_after_s=args.failsafe_after)
+    if args.rtl_below is not None:
+        params.update(rtl_below=args.rtl_below, rtl_hold_s=args.rtl_hold)
     put_entry("link", args, params)
 
 
@@ -573,7 +584,7 @@ def main(argv=None):
     p.add_argument("--from", dest="from_pct", type=float, default=None, metavar="PCT",
                    help="감소 시작 잔량 (기본: 장애가 걸리는 순간의 실제 값. SITL 은 100)")
     p.add_argument("--rtl-at", dest="rtl_pct", type=float, default=None, metavar="PCT",
-                   help="비행 중 잔량이 이 값(%%) 이하가 되면 기체 배터리 failsafe 귀환(RTL) 한 번 "
+                   help="비행 중 잔량이 이 값(%%) 미만이 되면 기체 배터리 failsafe 귀환(RTL) 한 번 "
                         "(ArduPilot BATT_FS_LOW_ACT=2 흉내)")
     common(p)
     p.set_defaults(func=cmd_battery)
@@ -599,6 +610,10 @@ def main(argv=None):
     p.add_argument("--failsafe-after", type=float, default=DEFAULT_FAILSAFE_AFTER_S, metavar="초",
                    help=f"두절 후 failsafe 까지 시간 (기본 {DEFAULT_FAILSAFE_AFTER_S:g} = "
                         f"ArduPilot FS_GCS_TIMEOUT 기본값)")
+    p.add_argument("--rtl-below", type=float, default=None, metavar="PCT",
+                   help="비행 중 링크 품질이 이 값(%%) 미만으로 --rtl-hold 초 이어지면 끊기기 전에 기체 귀환(RTL) 한 번")
+    p.add_argument("--rtl-hold", type=float, default=MODEL_LINK_RTL_HOLD_S, metavar="초",
+                   help=f"--rtl-below 가 이어져야 하는 시간 (기본 {MODEL_LINK_RTL_HOLD_S:g})")
     common(p)
     p.set_defaults(func=cmd_link)
 

@@ -75,17 +75,28 @@ LLM은 드론마다 섹터를 하나씩 배정만 한다(`submit_mission_plan`).
 | # | 시나리오 (회의 메모) | 장애 걸기 (`fault.py`) | 흐름 | 명령 |
 |---|---|---|---|---|
 | 0 | 정상 운용 (기준) | 없음 (`fault.py clear`) | drone-01 남, drone-02 북 → 둘 다 끝까지 수색(이동 7/7) → 홈 착륙. 통신 두절·미도달·비상 정지 없음 | `run_live.sh demo normal` |
-| 1 | 통신 두절: 거리가 멀면 드론을 다루지 않는다, 악화 → return home | 두 드론 모두 `link <드론> range --degraded-m 250 --down-m 330` (지상국에서 멀수록 나빠지는 환경) | 북으로 간 drone-02 만 250m 부터 링크 품질이 내려가고 330m 에서 끊김 → 5초 뒤 기체 귀환(RTL) → 미들웨어 `LINK_LOST` → 복구되면 귀환 구간·착륙. 남의 drone-01 (최대 230m)은 성공 | `run_live.sh demo link` |
-| 2 | 배터리 부족: timeout 처럼 처리, 한 대만 부족, full·부족 두 대 → 우선순위 기준 업무 처리 | `battery drone-01 0 --from 40 --drain 140 --rtl-at 20` (계획 전) | LLM 이 40% drone-01 에 가까운 남, 100% drone-02 에 먼 북 → drone-01 이 비행 중 20% 에서 기체 배터리 failsafe 귀환 → 미들웨어는 목표에 못 가는 것으로 보고 `WAYPOINT_TIMEOUT` → 귀환 구간·홈 착륙 → "못 끝낸 섹터 다시" → drone-02 가 남 수색 | `run_live.sh demo battery` |
+| 1 | 통신 악화·두절: 거리가 멀면 드론을 다루지 않는다, 악화 → return home | drone-01 만 `link drone-01 range --degraded-m 120 --down-m 200 --rtl-below 30` (통신 장비 이상으로 통신 거리 200m) | drone-01 의 링크 품질이 홈 100% → 200m 0% 로 빠르게 떨어진다. 남 섹터 입구(98m) 51%, 120m(40%)부터 악화, 첫 수색 줄의 140m(비행 약 42초)에서 30% 미만 → 3초 뒤 끊기기 전에 기체 귀환(RTL) → 미들웨어는 목표 미도달(`WAYPOINT_TIMEOUT`)로 귀환 구간·홈 착륙. drone-02 는 정상으로 북 수색 성공 | `run_live.sh demo link` |
+| 2 | 배터리 부족: timeout 처럼 처리, 한 대만 부족, full·부족 두 대 → 우선순위 기준 업무 처리 | drone-01 만 `battery drone-01 0 --from 35 --drain 315 --rtl-at 30` (계획 전, 배터리 이상으로 빠르게 소모) | LLM 이 35% drone-01 에 가까운 남, 100% drone-02 에 먼 북 → drone-01 이 빠르게 줄어 비행 약 45초(첫 수색 줄, 홈에서 약 160m)에 30% 미만 → 기체 배터리 failsafe 귀환 → 미들웨어는 목표에 못 가는 것으로 보고 `WAYPOINT_TIMEOUT` → 귀환 구간·홈 착륙 → "못 끝낸 섹터 다시" → drone-02 가 남 수색 | `run_live.sh demo battery` |
 | 3 | 구역 나눠 수색 중 웨이포인트에 일정 시간 안에 못 가면 return, 신규 배정 | `stall drone-02 --after-takeoff 20` (다음 goto 1번 무시) | drone-02 가 북 섹터 입구에서 다음 웨이포인트를 못 받음 → 60초 뒤 `WAYPOINT_TIMEOUT` → 미들웨어가 귀환 구간·홈 착륙 → "못 끝낸 섹터 다시" → drone-01 이 북 수색 | `run_live.sh demo timeout` |
 
 ```bash
 bash run_live.sh                 # 터미널 1: 미들웨어 + LLM + AirSim 섹터 선·지나간 길 + 미니맵 (LLM 키 입력)
 bash run_live.sh demo link       # 터미널 2: 장애 걸기 → 명령 → 끝까지 따라가며 판정 (normal, battery, timeout 도 같다)
 bash run_live.sh demo link --no-llm   # LLM 없이 같은 배정으로 (터미널 1 은 bash run_live.sh --no-llm 이어도 된다)
+bash run_live.sh demo link --web      # 명령은 웹 관제 화면(http://localhost:8001)에 사람이 직접 넣는다. 장애·판정은 터미널
 python3 mission_check.py --report     # 4개가 지금 설정으로 검증됐는지, 안 됐으면 무엇을 돌릴지
 ```
 
+- 기본 환경 모델 (`run_live.sh` 가 `SKYBUDDY_SIM_MODEL=1` 로 켠다, 정상 운용 포함): SITL 은 배터리가 늘 100% 이고
+  통신도 안 나빠지므로 실제처럼 만든다. 배터리는 시동이 걸린 동안 분당 4% 씩 준다 (만충 25분 비행).
+  링크 품질은 홈(지상국)에서 멀어질수록 아주 천천히 낮아진다 (2km 에서 0, 400m 에서 80%).
+  상용 운용 기준으로 **배터리 30% 미만, 링크 품질 30% 미만이 3초**면 귀환(RTL)한다.
+  링크 30% 근거: 품질을 패킷 수신율로 보면 30% 미만에서는 3초 동안 샘플이 하나도 안 올 확률이 1% 를 넘고
+  명령을 3번 보내도 닿을 확률이 66% 미만이라 원격 제어를 믿을 수 없다. 이때 돌려보내면 돌아오는 길에 품질이
+  다시 올라 제어·텔레메트리가 유지되고 미들웨어가 바로 재배정할 수 있다. 0%(두절)까지 기다리면 기체가 눈먼 채
+  failsafe 에만 기대고, 50% 처럼 높이면 쓸 만한 구간에서 수색을 포기해 손해가 크다 (귀환 지점이 약 90m 앞당겨짐).
+  미니맵은 비행 중 배터리 30% 이하, 링크 품질 30% 이하, 통신 두절이면 드론 핀과 값이 빨갛게 깜박인다
+  (화면에 보이는 값 기준. 링크가 악화돼 샘플이 드물어져도 품질이 30% 보다 높으면 노란 글씨만).
 - `demo normal` 은 장애를 지우고 같은 명령을 보내, 배정 규칙(drone-01 남·drone-02 북) → 두 드론 모두 이동 7/7 →
   홈 착륙 → 통신 두절·미도달·비상 정지 없음을 본다. 실패한 드론이 없으므로 끝나고 다시 켜지 않고 장애 시나리오
   하나를 이어서 할 수 있다 (시연: 정상 → 장애)

@@ -20,14 +20,18 @@
 #   (mission-101 설명의 규칙: 배터리 적은 드론에 가까운 섹터, 비슷하면 drone-01 남·drone-02 북)
 #   bash ~/skybuddy/run_live.sh demo normal     0. 정상 운용(장애 없음): drone-01 남·drone-02 북 끝까지 수색 -> 둘 다 홈 착륙
 #                                                 (실패한 드론이 없어 다시 켜지 않고 장애 시나리오 하나를 이어서 할 수 있다)
-#   bash ~/skybuddy/run_live.sh demo link       1. 통신 두절: 북으로 간 drone-02 링크가 250m 부터 나빠지고 330m 에서 끊김
-#                                                 -> 기체 귀환(RTL) -> 미들웨어 LINK_LOST -> 복구 -> 귀환·착륙. drone-01 은 성공
-#   bash ~/skybuddy/run_live.sh demo battery    2. 배터리 부족: drone-01 40% (drone-02 100%) -> LLM 이 drone-01 에 남(가까운 곳)
-#                                                 -> 20% 에서 귀환 -> 미들웨어 timeout 처럼 처리(WAYPOINT_TIMEOUT -> 귀환·착륙)
-#                                                 -> "못 끝낸 섹터 다시" -> drone-02 가 남 수색
+#   bash ~/skybuddy/run_live.sh demo link       1. 통신 악화·두절: drone-01 만 통신 장비 이상(통신 거리 200m). 남으로 간 drone-01 의
+#                                                 링크 품질이 빠르게 떨어져 30% 미만이 3초 이어지면 끊기기 전에 기체 귀환(RTL)
+#                                                 -> 미들웨어가 목표 미도달로 처리 -> 귀환·착륙. drone-02 는 정상 수색
+#   bash ~/skybuddy/run_live.sh demo battery    2. 배터리 부족: drone-01 만 배터리 이상 35% (drone-02 100%) -> LLM 이 drone-01 에
+#                                                 남(가까운 곳) -> 빠르게 줄어 비행 약 45초에 30% 미만 -> 귀환 -> 미들웨어
+#                                                 timeout 처럼 처리 -> "못 끝낸 섹터 다시" -> drone-02 가 남 수색
+#   기본 환경 모델(SKYBUDDY_SIM_MODEL=1, 정상 운용 포함): 배터리는 비행 중 분당 4% 씩 줄고 30% 미만이면 귀환,
+#   링크 품질은 홈에서 멀어질수록 아주 천천히 낮아지고(400m 에서 80%) 30% 미만 3초면 귀환한다
 #   bash ~/skybuddy/run_live.sh demo timeout    3. 웨이포인트 미도달: drone-02 가 북에서 웨이포인트로 못 감 -> 60초 뒤
 #                                                 WAYPOINT_TIMEOUT -> 귀환·착륙 -> "못 끝낸 섹터 다시" -> drone-01 이 북 수색
 #   (LLM 없이 같은 배정으로: 뒤에 --no-llm. 예: bash ~/skybuddy/run_live.sh demo link --no-llm)
+#   (명령은 웹 관제 화면 http://localhost:8001 에서 사람이 직접: 뒤에 --web. 장애 걸기·따라가기·판정은 터미널이 한다)
 #   장애 드론은 unavailable 로 남는다. 다음 시나리오 전에 run_live.sh 를 끄고 AirSim -> start_hetero_sim.sh ->
 #   run_live.sh 를 다시 켠다 (demo 가 먼저 확인하고 알려 준다). 검증 현황: python3 ~/skybuddy/mission_check.py --report
 #
@@ -37,6 +41,9 @@
 
 API="http://127.0.0.1:8001"
 MCP_URL="http://127.0.0.1:9000/mcp"
+# 시연 설정 표시. 장애 값(아래 demo)이나 기본 환경 모델(fault_injection.py MODEL_*)을 바꾸면 이 줄도 바꾼다.
+# 기록 폴더에 남겨, mission_check.py --report 가 예전 설정으로 돌린 기록을 '지금 설정'으로 세지 않게 한다.
+SIM_SETUP="2026-11-18b 모델: 배터리 분당 4%·30% 미만 귀환, 링크 2km·30% 미만 3초 귀환 / 장애(drone-01 만, 빠르게): 배터리 35%→비행 45초에 30%, 링크 120·200m"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 newest_log() {       # 가장 최근 run_live 기록 폴더
@@ -103,14 +110,26 @@ fi
 if [ "${1:-}" = "demo" ]; then
     NAME="${2:-}"
     NOLLM=0
-    [ "${3:-}" = "--no-llm" ] && NOLLM=1
+    WEB=0
+    for OPT in "${@:3}"; do
+        case "$OPT" in
+            --no-llm) NOLLM=1 ;;
+            --web) WEB=1 ;;
+            *) echo "모르는 옵션: $OPT (--web 또는 --no-llm)"; exit 2 ;;
+        esac
+    done
+    if [ "$NOLLM" = 1 ] && [ "$WEB" = 1 ]; then
+        echo "--web 은 LLM 이 필요하다 (--no-llm 과 같이 쓸 수 없다)"
+        exit 2
+    fi
     case "$NAME" in
         normal|link|battery|timeout) ;;
         *)
-            echo "시나리오를 줄 것: bash $0 demo <normal | link | battery | timeout> [--no-llm]"
+            echo "시나리오를 줄 것: bash $0 demo <normal | link | battery | timeout> [--web | --no-llm]"
+            echo "  --web: 명령은 웹 관제 화면(http://localhost:8001)에서 직접 넣는다. 장애 걸기·판정은 이 터미널이 한다"
             echo "  normal   0. 정상 운용: 장애 없이 drone-01 남·drone-02 북 끝까지 수색 → 둘 다 홈 착륙"
-            echo "  link     1. 통신 두절: 북으로 간 드론 링크 250m 악화 → 330m 두절 → 기체 귀환 → 복구 → 귀환·착륙"
-            echo "  battery  2. 배터리 부족: drone-01 40% → 가까운 남 배정 → 20% 에서 귀환(timeout 처럼) → 남을 drone-02 에 재배정"
+            echo "  link     1. 통신 악화·두절: drone-01 링크 품질이 빠르게 떨어져 30% 미만 → 끊기기 전에 귀환·착륙 (drone-02 정상)"
+            echo "  battery  2. 배터리 부족: drone-01 35% → 가까운 남 배정 → 빠르게 줄어 30% 미만에서 귀환 → 남을 drone-02 에 재배정"
             echo "  timeout  3. 웨이포인트 미도달: drone-02 가 북에서 못 감 → 60초 뒤 귀환·착륙 → 북을 drone-01 에 재배정"
             exit 2 ;;
     esac
@@ -140,6 +159,11 @@ if [ "${1:-}" = "demo" ]; then
             echo "LLM 없이 배정: $2"
             # shellcheck disable=SC2086 - 배정은 낱말마다 인자로 넘긴다
             python3 "$HERE/run_plan.py" mission-101 $2 --no-wait
+        elif [ "$WEB" = 1 ]; then
+            echo "▶ 웹 관제 화면(http://localhost:8001) 채팅창에 아래 문장을 그대로 넣고 [전송]:"
+            echo
+            echo "    $1"
+            echo
         else
             echo "LLM 에 보냄: $1"
             echo "(LLM 이 도구를 여러 번 부르면 답이 오기까지 수십 초 걸린다)"
@@ -152,6 +176,8 @@ if [ "${1:-}" = "demo" ]; then
     ORDER1="mission-101 임무: 남쪽과 북쪽 섹터를 드론 두 대로 하나씩 맡아 수색해 줘. 어느 드론이 어느 섹터를 맡을지는 드론 상태를 보고 정해 줘."
     PLAN1="drone-01=sector-0-0 drone-02=sector-1-1"
     ORDER2="mission-101 임무: 장애로 못 끝낸 섹터를 지금 쓸 수 있는 드론에 다시 배정해서 수색해 줘."
+    FOLLOW=(--follow)               # 웹에서 사람이 명령을 넣는 동안 계획을 오래 기다린다
+    [ "$WEB" = 1 ] && FOLLOW+=(--plan-wait 900 --timeout 2400)
 
     SINCE="$(date +%s.%N)"
     clear_faults
@@ -159,14 +185,16 @@ if [ "${1:-}" = "demo" ]; then
         normal)
             echo "=== 0. 정상 운용 - 장애 없음 (기록 $LOG) ===" ;;
         link)
-            echo "=== 1. 통신 두절 (기록 $LOG) ==="
-            # 지상국에서 멀수록 통신이 나빠지는 환경: 두 드론 모두 같은 규칙. 북(먼 섹터)으로 간 드론만 330m 를 넘는다
-            fault link drone-01 range --degraded-m 250 --down-m 330
-            fault link drone-02 range --degraded-m 250 --down-m 330 ;;
+            echo "=== 1. 통신 악화·두절 (기록 $LOG) ==="
+            # drone-01 만 통신 장비 이상 (통신 거리가 200m 로 줄어듦), drone-02 는 정상.
+            # drone-01 의 링크 품질이 홈 100% -> 200m 0% 로 빠르게 떨어진다: 남 섹터 입구(98m) 51%, 120m(40%)부터 악화,
+            # 첫 수색 줄의 140m(비행 약 42초)에서 30% 미만 -> 3초 뒤 끊기기 전에 기체 귀환 (상용 기준 30%, fault_injection.py)
+            fault link drone-01 range --degraded-m 120 --down-m 200 --rtl-below 30 ;;
         battery)
             echo "=== 2. 배터리 부족 (기록 $LOG) ==="
-            # drone-01 만 부족: 40% 에서 시작해 비행 중 줄고 20% 에서 기체 배터리 failsafe 귀환
-            fault battery drone-01 0 --from 40 --drain 140 --rtl-at 20 ;;
+            # drone-01 만 배터리 이상: 35% 에서 시작해 빠르게 줄어(비행 45초에 5%) 첫 수색 줄(홈에서 약 160m)에서
+            # 30% 미만 -> 기체 배터리 failsafe 귀환. drone-02 는 정상(분당 4%)
+            fault battery drone-01 0 --from 35 --drain 315 --rtl-at 30 ;;
         timeout)
             echo "=== 3. 웨이포인트 미도달 (기록 $LOG) ==="
             # drone-02 가 이륙하고 20초 뒤 다음 웨이포인트 하나를 못 받는다 (북 섹터 입구에서 멈춤)
@@ -175,13 +203,13 @@ if [ "${1:-}" = "demo" ]; then
     send_order "$ORDER1" "$PLAN1" || exit 1
     echo
     if [ "$NAME" = normal ] || [ "$NAME" = link ]; then
-        python3 "$HERE/mission_check.py" "$EVENTS" --follow --since "$SINCE" --scenario "$NAME"
+        python3 "$HERE/mission_check.py" "$EVENTS" "${FOLLOW[@]}" --since "$SINCE" --scenario "$NAME"
         RC=$?
         echo "검증 현황: python3 $HERE/mission_check.py --report"
         exit $RC
     fi
     # 배터리 부족·미도달: 1단계(장애 → 귀환·착륙, 다른 드론 성공)가 기대대로면 재배정 명령을 보낸다
-    if ! python3 "$HERE/mission_check.py" "$EVENTS" --follow --since "$SINCE" --scenario "$NAME-1"; then
+    if ! python3 "$HERE/mission_check.py" "$EVENTS" "${FOLLOW[@]}" --since "$SINCE" --scenario "$NAME-1"; then
         echo "1단계가 기대와 달라 재배정 명령을 보내지 않는다 (위 [실패] 줄 참고)"
         exit 1
     fi
@@ -192,7 +220,7 @@ if [ "${1:-}" = "demo" ]; then
     SINCE2="$(date +%s.%N)"
     send_order "$ORDER2" "$PLAN2" || exit 1
     echo
-    python3 "$HERE/mission_check.py" "$EVENTS" --follow --since "$SINCE2" --judge-since "$SINCE" --scenario "$NAME"
+    python3 "$HERE/mission_check.py" "$EVENTS" "${FOLLOW[@]}" --since "$SINCE2" --judge-since "$SINCE" --scenario "$NAME"
     RC=$?
     echo "검증 현황: python3 $HERE/mission_check.py --report"
     exit $RC
@@ -394,7 +422,9 @@ export MIDDLEWARE_SCENARIOS_DIR="$BASE/scenarios/missions"
 export MIDDLEWARE_EVENT_LOG="$OUT/mission-events.jsonl"
 export SKYBUDDY_FAULT_LOG="$OUT/fault-events.jsonl"
 export SKYBUDDY_TELEMETRY_LOG="$OUT/telemetry.jsonl"
+export SKYBUDDY_SIM_MODEL=1     # 기본 환경 모델: 배터리 소모·거리에 따른 링크 품질·30% 미만 귀환 (정상 운용 포함)
 cp "$MIDDLEWARE_DRONES_CONFIG" "$OUT/drones.sitl.json" 2>/dev/null    # mission_check.py --report 가 설정을 비교한다
+echo "$SIM_SETUP" > "$OUT/sim_setup.txt"
 
 SERVER=""
 HELPERS=()
@@ -421,6 +451,25 @@ stop_all() {
 }
 trap stop_all EXIT
 trap 'exit 130' INT TERM
+
+# WSL 에서 Windows 프로그램(cmd.exe·powershell.exe)을 실행할 수 있어야 미니맵 창이 저절로 뜨고 오른쪽 아래에 고정된다.
+# 꺼져 있으면 cmd.exe 가 'Exec format error' 로 끝난다 (WSL interop 등록이 빠진 상태).
+interop_ok() {
+    grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null || return 0      # WSL 이 아니면 상관없다
+    grep -qs '^enabled' /proc/sys/fs/binfmt_misc/WSLInterop /proc/sys/fs/binfmt_misc/WSLInterop-late
+}
+interop_help() {
+    echo "!! WSL 에서 Windows 프로그램 실행(interop)이 꺼져 있어 미니맵 창이 저절로 안 뜬다 (cmd.exe: Exec format error)"
+    echo "   웹 관제 화면(http://localhost:8001)의 미니맵 칸에는 그대로 나온다."
+    echo "   따로 보기: Windows 에서 Win+R → msedge --app=http://localhost:8765/?bare=1 --window-size=380,420"
+    echo "   다시 켜기 (암호를 물으면 입력): sudo sh -c 'echo :WSLInterop:M::MZ::/init:PF > /proc/sys/fs/binfmt_misc/register'"
+    echo "   WSL 을 다시 켜도 안 꺼지게 (한 번): echo ':WSLInterop:M::MZ::/init:PF' | sudo tee /usr/lib/binfmt.d/WSLInterop.conf"
+    echo "   고친 뒤 cmd.exe /c echo ok 가 ok 면 run_live.sh 를 다시 켠다 (미니맵 창이 뜬다)"
+}
+if ! interop_ok; then
+    interop_help
+    echo
+fi
 
 echo "=== 1) 장애 주입 지우기 (시험에서 남은 장애가 실제 비행에 끼어들지 않게) ==="
 python3 "$SCRIPTS/fault.py" clear
@@ -452,7 +501,9 @@ echo
 echo "=== 4) AirSim 에 드론 지나간 길 + 미니맵 (섹터 4개 전부) ==="
 python3 "$SCRIPTS/track_drones.py" --stream "$SKYBUDDY_TELEMETRY_LOG" > "$OUT/tracker.log" 2>&1 &
 HELPERS+=($!)
-python3 "$SCRIPTS/minimap.py" --mission "$M101" --stream "$SKYBUDDY_TELEMETRY_LOG" > "$OUT/minimap.log" 2>&1 &
+# --truth-log: AirSim 참값 위치를 남겨 kpi_report.py 가 기체 보고 위치와의 오차(수집 정확성)를 잰다
+python3 "$SCRIPTS/minimap.py" --mission "$M101" --stream "$SKYBUDDY_TELEMETRY_LOG" \
+    --truth-log "$OUT/airsim_truth.jsonl" > "$OUT/minimap.log" 2>&1 &
 MINIMAP=$!
 for _ in $(seq 40); do
     grep -qE "^(브라우저 창|열어 둔 미니맵)" "$OUT/minimap.log" 2>/dev/null && break
@@ -496,15 +547,17 @@ echo "=== 준비 끝 ==="
 if [ "$LLM" = 1 ]; then
     echo "다른 터미널에서 (장애 시나리오가 끝나면 이 창 Ctrl+C → AirSim·start_hetero_sim.sh·run_live.sh 다시):"
     echo "  bash $SCRIPTS/run_live.sh demo normal     0. 정상 운용 (장애 없음. 끝나고 다시 켜지 않고 장애 하나를 이어서 해도 된다)"
-    echo "  bash $SCRIPTS/run_live.sh demo link       1. 통신 두절"
+    echo "  bash $SCRIPTS/run_live.sh demo link       1. 통신 악화·두절"
     echo "  bash $SCRIPTS/run_live.sh demo battery    2. 배터리 부족"
     echo "  bash $SCRIPTS/run_live.sh demo timeout    3. 웨이포인트 미도달"
     echo "  (그냥 명령: bash $SCRIPTS/run_live.sh say \"...\",  점검: bash $SCRIPTS/run_live.sh check)"
+    echo "웹 관제 화면: http://localhost:8001  (명령을 웹에서 직접 넣으려면 demo 뒤에 --web. 예: demo link --web)"
 else
     echo "다른 터미널에서 LLM 없이 같은 배정으로: bash $SCRIPTS/run_live.sh demo <normal|link|battery|timeout> --no-llm"
 fi
 echo "검증 현황: python3 $SCRIPTS/mission_check.py --report"
 echo "섹터 이름: sector-0-0 남, sector-0-1 동, sector-1-0 서, sector-1-1 북 (미니맵 글씨)"
+interop_ok || interop_help
 echo "착륙한 뒤 Ctrl+C 로 전부 끈다. 기록: $OUT"
 echo "--- 미들웨어 이벤트 ---"
 tail -n 0 -F "$MIDDLEWARE_EVENT_LOG" 2>/dev/null | python3 -u -c '

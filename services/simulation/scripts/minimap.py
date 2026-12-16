@@ -236,9 +236,10 @@ class Tracker:
     """드론 위치(AirSim 참값, 안 되면 텔레메트리 기록)와 고도·배터리·링크 값(텔레메트리 기록)을 주기적으로 읽는다."""
 
     def __init__(self, frame, vehicles, connect, stream=None, source="auto", override=None, clock=time.time,
-                 follow=False):
+                 follow=False, truth_log=None):
         self.frame = frame
         self.vehicles = list(vehicles)
+        self.truth_log = truth_log      # AirSim 참값 위치를 남길 파일 (kpi_report.py 수집 정확성). None 이면 안 남김
         self.connect = connect          # () -> AirSim RPC (call 메서드). 자체 점검은 가짜를 넣는다
         self.stream = stream
         self.follow = follow            # True 면 1초마다 가장 최근 텔레메트리 기록으로 바꿔 읽는다
@@ -299,16 +300,29 @@ class Tracker:
             self.names = names
             self.mapping = td.drone_mapping(names, self.override)
         try:
-            out = {}
+            out, truth = {}, []
             for name in self.names:
                 gp = self.rpc.call("simGetGroundTruthEnvironment", name)["geo_point"]
-                x, y = self.frame.xy(float(gp["latitude"]), float(gp["longitude"]))
-                out[self.mapping[name]] = (x, y, float(gp["altitude"]) - self.frame.alt0)
+                lat, lon, alt = float(gp["latitude"]), float(gp["longitude"]), float(gp["altitude"])
+                x, y = self.frame.xy(lat, lon)
+                out[self.mapping[name]] = (x, y, alt - self.frame.alt0)
+                truth.append({"t": now, "drone": self.mapping[name], "lat": lat, "lon": lon, "alt_m": alt})
         except Exception as e:  # noqa: BLE001 - AirSim 을 다시 켜면 연결이 끊긴다. 다시 붙는다
             self._fail(now, f"AirSim 응답 없음 ({e})")
             return None
         self.note = None
+        if self.truth_log and truth:
+            self._write_truth(truth)
         return out
+
+    def _write_truth(self, rows):
+        """AirSim 참값 위치를 한 줄씩 남긴다. 기체가 보고한 텔레메트리와 비교해 수집 정확성을 잰다."""
+        try:
+            with open(self.truth_log, "a", encoding="utf-8") as f:
+                for r in rows:
+                    f.write(json.dumps(r) + "\n")
+        except OSError:
+            self.truth_log = None       # 못 쓰면 이후로는 시도하지 않는다 (미니맵은 계속)
 
     def _fail(self, now, note):
         sock = getattr(self.rpc, "sock", None)
@@ -954,6 +968,8 @@ def main(argv=None):
     parser.add_argument("--corner", choices=sorted(PIN_CORNERS), default="right",
                         help="미니맵 창을 둘 아래 구석. right = AirSim 작은 창 3 자리 (기본, 숨긴 창), left = 작은 창 1 자리")
     parser.add_argument("--no-pin", action="store_true", help="미니맵 창을 화면 구석에 고정하지 않는다")
+    parser.add_argument("--truth-log", default=os.environ.get("SKYBUDDY_TRUTH_LOG"),
+                        help="AirSim 참값 위치를 남길 파일 (kpi_report.py 수집 정확성용. run_live.sh 가 실행 폴더로 준다)")
     parser.add_argument("--demo", action="store_true", help="AirSim 없이 드론을 가짜로 움직인다 (화면 확인용)")
     parser.add_argument("--selftest", action="store_true", help="자체 점검 (AirSim·SITL 불필요)")
     args = parser.parse_args(argv)
@@ -1002,7 +1018,7 @@ def main(argv=None):
         follow = not args.stream and not os.environ.get("SKYBUDDY_TELEMETRY_LOG")
         tracker = Tracker(frame, vehicles, lambda: mp.Rpc(host, airsim_port, timeout=5),
                           stream=args.stream or (newest_stream() if follow else stream_log_path()),
-                          source=args.source, override=args.map, follow=follow)
+                          source=args.source, override=args.map, follow=follow, truth_log=args.truth_log)
     app = App(map_data, tracker)
     screen = has_display()
     bind = args.bind or ("127.0.0.1" if screen else "0.0.0.0")
@@ -1125,6 +1141,8 @@ const PAGE_ID = "__PAGE_ID__";              // 서버가 화면 코드 버전으
 const PAGE_PLACEHOLDER = "__PAGE_" + "ID__";
 const PERIOD_MS = 200;
 const STALE_S = 3, GONE_S = 120;
+const LOW_BAT = 30;           // 배터리 이 값 이하면 경고 (깜박임). 귀환은 30% 미만에서 한다
+const LOW_LINK = 30;          // 링크 품질 이 값 이하면 경고 (깜박임). 귀환은 30% 미만이 3초 이어질 때 한다
 const FONT = '"Malgun Gothic","Segoe UI",system-ui,sans-serif';
 const WHITE = [235, 240, 248];
 const PIP_CSS = "html,body{margin:0;height:100%;background:#0b0f16;overflow:hidden}" +
@@ -1303,14 +1321,29 @@ function isLost(d) {
   return stale && !grounded;
 }
 
-function statusSegments(d) {
+// 비행 중 경고: 배터리 30% 이하 또는 링크 품질 30% 이하 (화면에 보이는 반올림 값 기준. '30%' 가 보이면 깜박인다).
+// 기록이 끊긴 통신 두절은 isLost. 링크가 degraded(샘플이 드물어짐)여도 품질이 30% 보다 높으면 노란 글씨만.
+function lowBattery(d) { return d.bat != null && Math.round(d.bat) <= LOW_BAT; }
+function linkBad(d) {
+  return d.link_state === "down" || (d.link != null && Math.round(d.link) <= LOW_LINK);
+}
+function isWarn(d) {
+  if (d.age == null || d.age > STALE_S) return false;    // 값이 오래됐으면(끊김·시동 꺼짐) 경고하지 않는다
+  const grounded = d.armed === false || (d.alt != null && d.alt < 1.0);
+  return !grounded && (lowBattery(d) || linkBad(d));
+}
+
+function statusSegments(d) {  // [글, 색, 깜박임]
   if (d.age == null || d.age > GONE_S) return [["기록 없음", GRAY]];
-  if (isLost(d)) return [[`끊김 ${Math.round(d.age)}초`, "#ff5a5a"]];
+  if (isLost(d)) return [[`끊김 ${Math.round(d.age)}초`, "#ff5a5a", true]];
   const idle = d.age > STALE_S;     // 시동 꺼짐: 마지막으로 받은 값을 흐리게
+  const warn = isWarn(d);
   const out = [];
   if (d.alt != null) out.push([`고도 ${Math.round(d.alt)}m`, idle ? GRAY : "#e0e6ee"]);
-  if (d.bat != null) out.push([`배터리 ${Math.round(d.bat)}%`, idle ? GRAY : d.bat < 20 ? "#ff5a5a" : d.bat < 40 ? "#ffc247" : "#cfe8cf"]);
-  if (d.link != null) out.push([`링크 ${Math.round(d.link)}%`, idle ? GRAY : d.link < 30 ? "#ff5a5a" : d.link < 60 ? "#ffc247" : "#cfe0f5"]);
+  if (d.bat != null) out.push([`배터리 ${Math.round(d.bat)}%`,
+    idle ? GRAY : lowBattery(d) ? "#ff5a5a" : d.bat < 50 ? "#ffc247" : "#cfe8cf", warn && lowBattery(d)]);
+  if (d.link != null) out.push([`링크 ${Math.round(d.link)}%`,
+    idle ? GRAY : linkBad(d) ? "#ff5a5a" : d.link < 60 ? "#ffc247" : "#cfe0f5", warn && linkBad(d)]);
   return out.length ? out : [["값 없음", GRAY]];
 }
 
@@ -1484,7 +1517,8 @@ function draw() {
   g.textAlign = "left";
   g.fillText(`${len} m`, sx0 + 4, sy0 - 9);
 
-  // 드론 핀: 번호 원 + 이동 방향 삼각형. 비행 중인데 기록이 끊기면 빨간 테두리가 깜박인다.
+  // 드론 핀: 번호 원 + 이동 방향 삼각형. 비행 중에 통신 두절(기록 끊김)·링크 품질 30% 이하·배터리 30% 이하면
+  // 빨간 테두리가 깜박인다 (아래 데이터 줄의 해당 값도 같이 깜박인다).
   const blink = Math.floor(performance.now() / 500) % 2 === 0;
   const pins = [];
   for (const d of drones) {
@@ -1511,7 +1545,7 @@ function draw() {
       g.fillStyle = rgba(c, 1);
       g.fill();
     }
-    if (isLost(d) && blink) {
+    if ((isLost(d) || isWarn(d)) && blink) {
       g.beginPath();
       g.arc(px, py, 12.5, 0, Math.PI * 2);
       g.strokeStyle = "#ff4d4d";
@@ -1562,7 +1596,7 @@ function draw() {
       g.textAlign = "right";
       g.font = `600 11px ${FONT}`;
       for (let k = segs.length - 1; k >= 0; k--) {
-        g.fillStyle = segs[k][1];
+        g.fillStyle = segs[k][2] && !blink ? "rgba(255,90,90,0.28)" : segs[k][1];
         g.fillText(segs[k][0], rx, ly);
         rx -= g.measureText(segs[k][0]).width + 8;
       }

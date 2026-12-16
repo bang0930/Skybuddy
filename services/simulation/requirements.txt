@@ -1,5 +1,9 @@
 # MAVLink 어댑터용
 pymavlink>=2.4.37
+# AirSim API 도구 (map_probe·track_drones·minimap): airsim 패키지 없이 msgpack-rpc 를 직접 쓴다
+msgpack
+# kpi_report.py (커버리지 계산). 미들웨어 requirements 와 같은 범위
+shapely>=2.0,<3.0
 
 # DDS 어댑터는 pip 로 설치하지 않는다.
 # ROS 2 Humble 을 설치하고 환경을 소싱하면 rclpy 가 함께 제공된다.
