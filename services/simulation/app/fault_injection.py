@@ -9,11 +9,13 @@
   -------   ---------------------------------------------------   -----------------------------------
   battery   battery_remaining_pct, battery_voltage_v               DroneState.battery_percent / _voltage_v
             drain: 시동이 걸린 동안만 줄어든다 (비행 시간 기준)
-            rtl_pct: 이 값 이하가 되면 기체 배터리 failsafe 귀환(RTL) 한 번
+            rtl_pct: 이 값 미만이 되면 기체 배터리 failsafe 귀환(RTL) 한 번
             0% 가 되면 더 날 수 없으므로 그 자리 강제 착륙(LAND)
   link      link_quality_pct (0~100, 텔레메트리 새 필드)          매퍼에 한 줄 추가하면 DroneState 로
             range: 홈에서 멀어질수록 품질이 내려가고,
                    degraded_m 을 넘으면 샘플이 드물게,             observed_at 이 늦어짐 (connected 유지)
+                   rtl_below: 품질이 이 값 미만으로 몇 초 이어지면  기체가 목표로 안 가 WAYPOINT_TIMEOUT
+                              끊기기 전에 기체 귀환(RTL) 한 번
                    down_m 을 넘으면 샘플·명령이 끊긴다             telemetry_timeout_s 후 disconnected
             degraded: 샘플을 interval_s 에 1개만 줌               observed_at 이 늦어짐 (connected 유지)
             down: 샘플 없음 + 명령이 기체에 안 닿음                telemetry_timeout_s 후 disconnected
@@ -23,11 +25,19 @@ SITL 은 배터리가 비행 내내 100% 이고(실측) 통신도 끊기지 않�
 비행 컨트롤러(ArduPilot)는 이 장애를 모른다. 그래서 실제 기체라면 스스로 했을 동작을 어댑터가 대신 보낸다.
   - 통신 두절이 failsafe_after_s(기본 5초 = ArduPilot FS_GCS_TIMEOUT 기본값) 이어지면 RTL 등.
     미들웨어(#42)는 두절 중 명령을 보내지 않고 이 failsafe 를 기다린다.
-  - 배터리 부족(rtl_pct 를 준 경우): 잔량이 그 값 이하가 되면 RTL. ArduPilot 배터리 failsafe 를
+  - 통신 악화(rtl_below): 링크 품질이 기준 미만으로 이어지면 끊기기 전에 RTL (아래 MODEL_LINK_RTL_PCT 근거).
+  - 배터리 부족(rtl_pct 를 준 경우): 잔량이 그 값 미만이 되면 RTL. ArduPilot 배터리 failsafe 를
     BATT_FS_LOW_ACT=2(RTL)로 설정한 기체와 같다. 미들웨어에는 기체가 목표로 안 가는 것으로 보여
     WAYPOINT_TIMEOUT 이 되고, 미들웨어가 귀환 구간을 보낸 뒤 착륙시킨다 (장애 시나리오 2).
   - 배터리 0%: 그 자리 착륙(LAND). rtl_pct 가 없으면 그 전에는 아무것도 하지 않는다 (ArduPilot 기본값
     BATT_FS_LOW_ACT, BATT_FS_CRT_ACT = 0 은 "경고만").
+
+[기본 환경 모델] SKYBUDDY_SIM_MODEL=1 (run_live.sh 가 켠다). 장애를 걸지 않아도(정상 운용) 실제처럼:
+  - 배터리: 100% 에서 시동이 걸린 동안 분당 4% 씩 준다 (만충 25분 비행). 30% 미만이면 귀환(RTL).
+    배터리 장애는 그 드론의 '지금 잔량'을 정하고(예: 35%), 그 뒤로도 같은 속도로 준다.
+  - 링크: 홈(지상국)에서 멀어질수록 아주 천천히 낮아진다 (2km 에서 0, 400m 에서 80%).
+    품질 30% 미만이 3초 이어지면 끊기기 전에 귀환(RTL). 링크 장애(range)는 통신 거리를 줄인다(전파 간섭 등).
+  fault.py clear 로 지워지지 않는다 (장애가 아니라 환경이다).
 
 [제어 방법]
 fault.py 가 제어 파일(JSON)을 쓰고 어댑터가 0.2초마다 읽는다. 프로세스가 달라도 되므로
@@ -52,6 +62,7 @@ fault.py 가 제어 파일(JSON)을 쓰고 어댑터가 0.2초마다 읽는다. 
   SKYBUDDY_TELEMETRY_LOG    텔레메트리 기록 (기본 ~/skybuddy/logs/telemetry-stream.jsonl, 0 이면 끔)
   SKYBUDDY_FAULT_INJECTION  0 이면 주입 기능 전체를 끈다 (실기체에서는 반드시 0)
   SKYBUDDY_FAULT_POLL_S     제어 파일 확인 주기 (기본 0.2초)
+  SKYBUDDY_SIM_MODEL        1 이면 기본 환경 모델(배터리 소모·거리에 따른 링크 품질·30% 귀환)을 켠다
 
 이 모듈은 표준 라이브러리만 쓴다. fault.py 와 시험 코드도 같은 함수를 쓴다.
 """
@@ -69,6 +80,7 @@ LOG_ENV = "SKYBUDDY_FAULT_LOG"
 STREAM_ENV = "SKYBUDDY_TELEMETRY_LOG"
 ENABLE_ENV = "SKYBUDDY_FAULT_INJECTION"
 POLL_ENV = "SKYBUDDY_FAULT_POLL_S"
+MODEL_ENV = "SKYBUDDY_SIM_MODEL"
 
 DEFAULT_CONTROL_FILE = "/tmp/skybuddy_faults.json"
 DEFAULT_EVENT_LOG = "~/skybuddy/logs/fault-events.jsonl"
@@ -96,6 +108,23 @@ FAILSAFE_MODES = ("rtl", "land", "none")
 DEFAULT_FAILSAFE = "rtl"
 # ArduPilot FS_GCS_TIMEOUT 기본값. 미들웨어 DispatcherConfig.link_loss_timeout_s 기본값과 같다.
 DEFAULT_FAILSAFE_AFTER_S = 5.0
+
+# ---- 기본 환경 모델 (SKYBUDDY_SIM_MODEL=1, 정상 운용에도 적용) ----
+# 배터리: 만충 100% 로 시동 걸린 채 25분이면 0% (소형 멀티콥터 비행 시간 20~30분). 분당 4%.
+MODEL_BATTERY_DRAIN_S = 1500.0
+# 배터리 귀환 기준: 이 값 미만이면 기체 배터리 failsafe 귀환 (상용 운용 정책, BATT_LOW 에 해당)
+MODEL_BATTERY_RTL_PCT = 30.0
+# 링크: 정상 환경에서 홈(지상국)으로부터 이 거리에서 품질 0 (텔레메트리 무선 1~2km 급). 400m 에서 80%.
+MODEL_LINK_RANGE_M = 2000.0
+# 링크 귀환 기준: 품질(패킷 수신율로 본다)이 이 값 미만으로 MODEL_LINK_RTL_HOLD_S 이어지면 끊기기 전에 귀환.
+#   30% 미만에서는 원격 제어를 믿을 수 없다: 샘플 4Hz 기준 미들웨어 telemetry_timeout_s(3초) 동안 하나도 안 올
+#   확률이 1% 를 넘고(0.7^12), 명령을 3번 다시 보내도 닿을 확률이 66% 미만(1-0.7^3)이다.
+#   이때 돌려보내면 돌아오는 길에 품질이 다시 올라가 제어·텔레메트리가 유지되고, 미들웨어가 바로 알아
+#   못 끝낸 구역을 다른 드론에 넘길 수 있다. 0%(완전 두절)까지 기다리면 기체가 눈먼 채 failsafe 에만
+#   기대고 재배정도 늦다. 50% 처럼 높이면 아직 쓸 만한 구간에서 수색을 포기해 손해가 크다
+#   (링크 장애 시연 환경에서 귀환 지점이 약 90m 앞당겨진다).
+MODEL_LINK_RTL_PCT = 30.0
+MODEL_LINK_RTL_HOLD_S = 3.0     # 순간적인 품질 저하로 돌려보내지 않도록 이만큼 이어져야 한다
 
 # 배터리 잔량(%) -> LiPo 셀 하나의 전압(V). 널리 쓰이는 휴지 전압 표(근사)이고 사이는 선형 보간한다.
 # 비행 중 실제 전압은 부하 때문에 조금 더 낮다. 목적은 잔량과 전압이 같은 방향으로 함께 움직이는 것이다.
@@ -137,6 +166,11 @@ def stream_log_path():
 
 def injection_enabled():
     return os.environ.get(ENABLE_ENV, "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def sim_model_enabled():
+    """기본 환경 모델(배터리 소모, 거리에 따른 링크 품질, 30% 귀환)을 쓸지. 기본은 끔 (시험·기존 동작 그대로)."""
+    return os.environ.get(MODEL_ENV, "0").strip().lower() in ("1", "true", "on", "yes")
 
 
 def drone_id_from_config(identities):
@@ -272,6 +306,10 @@ def validate_entry(entry):
                 raise ValueError(f"failsafe 는 {FAILSAFE_MODES} 중 하나여야 한다")
             if float(p.get("failsafe_after_s", DEFAULT_FAILSAFE_AFTER_S)) <= 0:
                 raise ValueError("failsafe_after_s 는 0보다 커야 한다")
+        if p.get("rtl_below") is not None and not 0.0 < float(p["rtl_below"]) < 100.0:
+            raise ValueError(f"링크 귀환 기준 rtl_below 는 0~100 사이여야 한다: {p['rtl_below']}")
+        if p.get("rtl_hold_s") is not None and float(p["rtl_hold_s"]) < 0:
+            raise ValueError("rtl_hold_s 는 0 이상이어야 한다")
     elif kind == "stall":
         count = p.get("count")
         if count is not None and int(count) < 1:
@@ -294,7 +332,7 @@ def describe_params(kind, params):
         else:
             text = f"{target:g}%"
         if p.get("rtl_pct") is not None:
-            text += f", {float(p['rtl_pct']):g}% 이하면 기체 귀환(RTL)"
+            text += f", {float(p['rtl_pct']):g}% 미만이면 기체 귀환(RTL)"
         if target <= 0:
             text += ", 0%가 되면 그 자리 강제 착륙"
         return text
@@ -311,8 +349,12 @@ def describe_params(kind, params):
             return f"down (샘플 없음, 명령 전달 안 됨, {fs_text})"
         if mode == "range":
             down = float(p["down_m"])
+            low = ""
+            if p.get("rtl_below") is not None:
+                low = (f"품질 {float(p['rtl_below']):g}% 미만 "
+                       f"{float(p.get('rtl_hold_s', MODEL_LINK_RTL_HOLD_S)):g}초면 기체 귀환(RTL), ")
             return (f"range (링크 품질 홈 100% -> {down:g}m 0%, {float(p['degraded_m']):g}m 넘으면 degraded, "
-                    f"{down:g}m 넘으면 down, {fs_text})")
+                    f"{low}{down:g}m 넘으면 down, {fs_text})")
         return str(mode)
     if kind == "stall":
         count = p.get("count")
@@ -339,7 +381,7 @@ class FaultInjector:
     """
 
     def __init__(self, identities, *, drone_id=None, control_file=None, event_log=None,
-                 stream_log=None, enabled=None, poll_s=None, clock=time.time, sleep=time.sleep):
+                 stream_log=None, enabled=None, poll_s=None, clock=time.time, sleep=time.sleep, model=None):
         if not drone_id:
             drone_id = drone_id_from_config(identities)
         seen = []
@@ -350,6 +392,7 @@ class FaultInjector:
         self.name = seen[0] if seen else "unknown"
         self._learn_name = not drone_id
         self.enabled = injection_enabled() if enabled is None else bool(enabled)
+        self.model = sim_model_enabled() if model is None else bool(model)   # 기본 환경 모델
         self.control_file = control_file or control_path()
         self.event_log = event_log or event_log_path()
         self.stream_log = stream_log_path() if stream_log is None else (stream_log or None)
@@ -386,8 +429,15 @@ class FaultInjector:
         self._battery_start = {}      # 배터리 항목 id -> (시작 잔량, 시작 시점의 비행 누적초)
         self._battery_level_logged = {}  # 배터리 항목 id -> 마지막으로 기록한 10% 구간
         self._battery_empty_done = {}    # 배터리 항목 id -> 0% 강제 착륙을 보냈는지
-        self._battery_low_done = {}      # 배터리 항목 id -> 부족(rtl_pct) 귀환을 보냈는지
+        self._battery_low_done = {}      # 배터리 항목 id(모델은 "model") -> 부족 귀환을 보냈는지
         self._battery_value_now = None   # 지금 주입 중인 잔량 (없으면 None)
+        self._model_pct = 100.0          # 기본 환경 모델의 지금 잔량 (만충에서 시작)
+        self._model_flight = 0.0         # 모델 잔량을 마지막으로 줄인 때의 비행 누적초
+        self._battery_model_ids = set()  # 모델 속도로 주는 배터리 항목 id (잔량만 정한 항목)
+
+        self._link_low_since = None      # 링크 품질이 귀환 기준 미만이 된 시각
+        self._link_low_done = False      # 이번 비행에서 통신 악화 귀환을 보냈는지 (착륙해 시동이 꺼지면 다시 본다)
+        self._link_low_sent = None       # 마지막으로 보낸 통신 악화 귀환 (상태 보고용)
 
         self._active = {}             # kind -> 지금 적용 중인 항목 id
         self._active_since = {}       # kind -> 적용 시작 시각
@@ -556,6 +606,13 @@ class FaultInjector:
             if old_id is not None:
                 self._log("fault_ended", kind=kind, entry_id=old_id,
                           reason=self._end_reason(kind, old_id))
+                if kind == "battery" and self.model and self._battery_value_now is not None:
+                    # 배터리 장애를 풀어도 잔량이 되돌아가지 않는다 (실제 배터리처럼 그 값에서 이어서 준다).
+                    # 잔량만 정한 항목은 이미 모델 값이라 그대로 이어지고, --drain/--ramp 항목은 마지막 값을 넘겨받는다.
+                    if old_id not in self._battery_model_ids:
+                        self._model_pct, self._model_flight = float(self._battery_value_now), self._flight_s
+                    if self._battery_low_done.get(old_id):
+                        self._battery_low_done["model"] = True
             if entry is not None:
                 extra = {}
                 if kind == "battery":
@@ -570,6 +627,7 @@ class FaultInjector:
         self._update_battery(now, actions)
         if actions:
             self._check_failsafe(now)
+            self._check_link_low(now)
 
     # ---------------------------------------------------------- 비행 시간 (배터리 기준)
 
@@ -591,25 +649,51 @@ class FaultInjector:
 
     # ---------------------------------------------------------- 배터리
 
+    def _model_drains(self, p):
+        """이 배터리 항목이 모델 속도로 주는가 (모델이 켜져 있고 --drain/--ramp 를 따로 주지 않았을 때)."""
+        return (self.model and float(p.get("drain_s", 0) or 0) <= 0
+                and float(p.get("ramp_s", 0) or 0) <= 0)
+
+    def _model_battery(self):
+        """기본 환경 모델의 잔량(%): 시동이 걸린 동안만 MODEL_BATTERY_DRAIN_S 에 100% 씩 준다."""
+        used = max(0.0, self._flight_s - self._model_flight)
+        self._model_flight = self._flight_s
+        self._model_pct = max(0.0, self._model_pct - 100.0 * used / MODEL_BATTERY_DRAIN_S)
+        return round(self._model_pct, 1)
+
     def _battery_begin(self, entry_id, entry):
-        """배터리 항목이 적용되기 시작할 때 시작 잔량과 기준 비행 시간을 정한다. 시작 잔량을 돌려준다."""
+        """배터리 항목이 적용되기 시작할 때 시작 잔량과 기준 비행 시간을 정한다. 시작 잔량을 돌려준다.
+
+        모델이 켜져 있고 감소 방법(--drain/--ramp)을 따로 주지 않았으면, 항목은 그 드론의 '지금 잔량'을
+        정할 뿐이고(--from 또는 pct) 그 뒤로는 모델 속도로 준다.
+        """
         p = entry.get("params") or {}
         start = p.get("from_pct")
-        if start is None:
-            raw = self._raw_battery
-            start = raw if raw is not None and raw > 0 else 100.0
+        if self._model_drains(p):
+            start = float(start if start is not None else p.get("pct", 100.0))
+            self._model_battery()                       # 지금까지 쓴 만큼 먼저 반영하고
+            self._model_pct, self._model_flight = start, self._flight_s
+            self._battery_model_ids.add(entry_id)
+        elif start is None:
+            if self.model:
+                start = self._model_battery()
+            else:
+                raw = self._raw_battery
+                start = raw if raw is not None and raw > 0 else 100.0
         start = float(start)
         self._battery_start[entry_id] = (start, self._flight_s)
         self._battery_level_logged[entry_id] = battery_level(start)
         return start
 
     def _battery_value(self, now):
-        """지금 주입할 잔량(%). 배터리 장애가 없으면 None."""
+        """지금 주입할 잔량(%). 배터리 장애도 기본 환경 모델도 없으면 None (어댑터 값 그대로)."""
         entry_id = self._active.get("battery")
         entry = self._entry(entry_id) if entry_id else None
         if entry is None:
-            return None
+            return self._model_battery() if self.model else None
         p = entry.get("params") or {}
+        if self._model_drains(p):
+            return self._model_battery()
         target = float(p.get("pct", 100.0))
         start, flight0 = self._battery_start.get(entry_id, (100.0, self._flight_s))
         drain = float(p.get("drain_s", 0) or 0)
@@ -630,32 +714,43 @@ class FaultInjector:
     def _battery_empty(self):
         return self._battery_value_now is not None and self._battery_value_now <= 0
 
+    def _battery_rtl_pct(self, entry_id):
+        """배터리 귀환 기준(%). 항목의 rtl_pct, 없으면 모델 기준(30), 모델도 꺼져 있으면 None."""
+        rtl_pct = ((self._entry(entry_id) or {}).get("params") or {}).get("rtl_pct") if entry_id else None
+        if rtl_pct is not None:
+            return float(rtl_pct)
+        return MODEL_BATTERY_RTL_PCT if self.model else None
+
     def _update_battery(self, now, actions):
-        """잔량을 다시 계산하고, 10% 구간을 내려갔으면 기록하고, 비행 중 0% 면 강제 착륙시킨다."""
+        """잔량을 다시 계산하고, 10% 구간을 내려갔으면 기록하고, 귀환 기준 미만이면 귀환, 비행 중 0% 면 강제 착륙."""
         entry_id = self._active.get("battery")
-        if entry_id is None:
+        if entry_id is None and not self.model:
             self._battery_value_now = None
             return
         value = self._battery_value(now)
         self._battery_value_now = value
         if value is None:
             return
-        level = battery_level(value)
-        if level < self._battery_level_logged.get(entry_id, 100):
-            self._battery_level_logged[entry_id] = level
-            self._log("fault_battery_level", entry_id=entry_id, level=level, pct=value,
-                      voltage_v=self._voltage_for(value), **self._where())
-        rtl_pct = ((self._entry(entry_id) or {}).get("params") or {}).get("rtl_pct")
-        if (rtl_pct is not None and 0 < value <= float(rtl_pct) and actions and self._armed is True
-                and entry_id not in self._battery_low_done):
-            self._battery_low_return(entry_id, value)
+        key = entry_id or "model"
+        if entry_id is not None:
+            level = battery_level(value)
+            if level < self._battery_level_logged.get(entry_id, 100):
+                self._battery_level_logged[entry_id] = level
+                self._log("fault_battery_level", entry_id=entry_id, level=level, pct=value,
+                          voltage_v=self._voltage_for(value), **self._where())
+        rtl_pct = self._battery_rtl_pct(entry_id)
+        if (rtl_pct is not None and 0 < value < rtl_pct and actions and self._armed is True
+                and key not in self._battery_low_done):
+            self._battery_low_return(key, value, rtl_pct)
         if (value <= 0 and actions and self._armed is True
-                and entry_id not in self._battery_empty_done):
-            self._battery_forced_landing(entry_id)
+                and key not in self._battery_empty_done):
+            self._battery_forced_landing(key)
 
-    def _battery_low_return(self, entry_id, value):
+    def _battery_low_return(self, entry_id, value, rtl_pct=None):
         """배터리 부족: 기체 배터리 failsafe(BATT_FS_LOW_ACT=2, RTL)를 흉내 내 홈으로 돌아가게 한다 (한 번)."""
         where = self._where()
+        if rtl_pct is not None:
+            where["threshold_pct"] = rtl_pct
         self._battery_low_done[entry_id] = False
         handler = self._failsafe_handler
         if handler is None:
@@ -748,14 +843,23 @@ class FaultInjector:
     def _link_interval(self):
         return float(self._link_params().get("interval_s", DEFAULT_DEGRADED_INTERVAL_S))
 
+    def _range_quality(self, center, range_m):
+        """기준점(없으면 처음 관측한 위치 = 홈)에서 0m 일 때 100, range_m 에서 0 이 되도록 거리에 비례."""
+        center = center or self._center_auto
+        if center is None or self._pos is None:
+            return 100.0
+        d = distance_m(center[0], center[1], self._pos[0], self._pos[1])
+        return round(min(100.0, max(0.0, 100.0 * (range_m - d) / range_m)), 1)
+
     def _link_quality(self):
         """링크 품질(%). 실기체의 RSSI·패킷 수신율에 해당하는 모의값.
 
-        장애 없음 100 / degraded quality_pct(기본 20) / down 0 /
+        장애 없음 100 (기본 환경 모델이 켜져 있으면 홈에서 MODEL_LINK_RANGE_M 에서 0 이 되도록 아주 천천히 하락) /
+        degraded quality_pct(기본 20) / down 0 /
         range 는 홈(기준점)에서 0m 일 때 100, down_m 에서 0 이 되도록 거리에 비례해 줄어든다.
         """
         if not self._active.get("link"):
-            return 100.0
+            return self._range_quality(None, MODEL_LINK_RANGE_M) if self.model else 100.0
         params = self._link_params()
         mode = params.get("mode")
         if mode == "down":
@@ -763,13 +867,55 @@ class FaultInjector:
         if mode == "degraded":
             return float(params.get("quality_pct", DEFAULT_DEGRADED_QUALITY))
         if mode == "range":
-            center = params.get("center") or self._center_auto
-            if center is None or self._pos is None:
-                return 100.0
-            d = distance_m(center[0], center[1], self._pos[0], self._pos[1])
-            down_m = float(params["down_m"])
-            return round(min(100.0, max(0.0, 100.0 * (down_m - d) / down_m)), 1)
+            return self._range_quality(params.get("center"), float(params["down_m"]))
         return 100.0
+
+    def _link_rtl_policy(self):
+        """(링크 품질 귀환 기준 %, 이어져야 하는 초). 링크 항목의 rtl_below, 없으면 모델 기준, 둘 다 없으면 (None, None)."""
+        params = self._link_params() if self._active.get("link") else {}
+        if params.get("rtl_below") is not None:
+            return float(params["rtl_below"]), float(params.get("rtl_hold_s", MODEL_LINK_RTL_HOLD_S))
+        if self.model:
+            return MODEL_LINK_RTL_PCT, MODEL_LINK_RTL_HOLD_S
+        return None, None
+
+    def _check_link_low(self, now):
+        """통신 악화 귀환: 비행 중 링크 품질이 기준 미만으로 hold 초 이어지면 끊기기 전에 RTL 을 한 번 흉내 낸다.
+
+        완전 두절(down)은 _check_failsafe 가 맡는다. 착륙해 시동이 꺼지면 다음 비행에서 다시 본다.
+        """
+        if self._armed is not True:
+            self._link_low_since = None
+            if self._armed is False:
+                self._link_low_done = False
+            return
+        threshold, hold = self._link_rtl_policy()
+        if threshold is None or self._link_state == "down":
+            self._link_low_since = None
+            return
+        quality = self._link_quality()
+        if quality >= threshold:
+            self._link_low_since = None
+            return
+        if self._link_low_done:
+            return
+        if self._link_low_since is None:
+            self._link_low_since = now
+        if now - self._link_low_since < hold:
+            return
+        self._link_low_done = True
+        fields = dict(pct=quality, threshold_pct=threshold, hold_s=hold, **self._where())
+        handler = self._failsafe_handler
+        if handler is None:
+            self._log("fault_link_low", sent=False, reason="no_handler", **fields)
+            return
+        try:
+            handler("rtl")
+        except Exception as e:  # noqa: BLE001 - 장애 흉내가 어댑터 동작을 깨면 안 된다
+            self._log("fault_link_low", sent=False, reason=f"{type(e).__name__}: {e}", **fields)
+            return
+        self._link_low_sent = "rtl"
+        self._log("fault_link_low", sent=True, mode="rtl", **fields)
 
     def _check_failsafe(self, now):
         """두절이 failsafe_after_s 이어지면 기체 failsafe 를 한 번 흉내 낸다 (두절마다 한 번)."""
@@ -1026,18 +1172,27 @@ class FaultInjector:
         with self._lock:
             self._evaluate(actions=False)
             now = self.clock()
+            threshold, hold = self._link_rtl_policy()
             out = {
                 "enabled": True,
+                "model": self.model,
                 "drone": self.name,
                 "identities": list(self.identities),
                 "armed": self._armed,
                 "flight_s": round(self._flight_s, 1),
                 "battery": None,
                 "link": {"state": self._link_state, "since": utc_iso(self._link_since),
-                         "quality_pct": self._link_quality()},
+                         "quality_pct": self._link_quality(), "rtl_below": threshold, "rtl_hold_s": hold,
+                         "low_return_sent": self._link_low_sent},
                 "stall": None,
                 "pending": [],
             }
+            if self.model and not self._active.get("battery"):
+                value = self._battery_value_now
+                out["battery"] = {"entry_id": None, "model": True, "battery_remaining_pct": value,
+                                  "battery_voltage_v": self._voltage_for(value) if value is not None else None,
+                                  "drain_s_full": MODEL_BATTERY_DRAIN_S, "rtl_pct": MODEL_BATTERY_RTL_PCT,
+                                  "low_return_sent": self._battery_low_done.get("model")}
             battery_id = self._active.get("battery")
             if battery_id:
                 p = (self._entry(battery_id) or {}).get("params") or {}
@@ -1055,7 +1210,7 @@ class FaultInjector:
                                              if flight0 is not None else None),
                     "empty": value is not None and value <= 0,
                     "forced_landing_sent": self._battery_empty_done.get(battery_id),
-                    "rtl_pct": float(p["rtl_pct"]) if p.get("rtl_pct") is not None else None,
+                    "rtl_pct": self._battery_rtl_pct(battery_id),
                     "low_return_sent": self._battery_low_done.get(battery_id),
                     "active_since": utc_iso(self._active_since["battery"]),
                 }
@@ -1169,6 +1324,14 @@ class FaultInjector:
                              f"실제 기체가 스스로 할 동작을 대신 보냄)")
             else:
                 self._stderr(f"{self.name} 배터리 부족 귀환(RTL)을 보내지 못함: {fields.get('reason')}")
+        elif event == "fault_link_low":
+            where = (f", 홈에서 {fields['home_distance_m']:g}m"
+                     if fields.get("home_distance_m") is not None else "")
+            if fields.get("sent"):
+                self._stderr(f"{self.name} 링크 품질 {fields['pct']:g}% (기준 {fields['threshold_pct']:g}% 미만 "
+                             f"{fields['hold_s']:g}초{where}) - 끊기기 전에 기체 귀환 RTL")
+            else:
+                self._stderr(f"{self.name} 통신 악화 귀환(RTL)을 보내지 못함: {fields.get('reason')}")
         elif event == "fault_battery_empty":
             if fields.get("sent"):
                 self._stderr(f"{self.name} 배터리 0% - 더 날 수 없어 그 자리 강제 착륙(LAND) "

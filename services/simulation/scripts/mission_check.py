@@ -18,9 +18,10 @@
 ("남쪽과 북쪽 섹터를 드론 두 대로 하나씩 맡아 수색해 줘. 어느 드론이 어느 섹터를 맡을지는 드론 상태를 보고 정해 줘")
   normal   0. 정상 운용(장애 없음, 기준): 배정 규칙대로(배터리가 같으면 drone-01 가까운 남, drone-02 먼 북) 두 드론이
               각자 섹터를 끝까지 수색하고 홈에 착륙. 통신 두절·미도달·비상 정지 없음
-  link     1. 통신 두절:먼 섹터(북)로 간 드론의 링크가 거리에 따라 나빠지다(250m) 끊김(330m) → 기체 귀환(RTL) →
-              미들웨어가 두절 감지(LINK_LOST) → 복구되면 귀환·착륙. 가까운 섹터 드론은 성공
-  battery  2. 배터리 부족: drone-01 배터리 40% → 우선순위 배정(부족한 드론에 가까운 섹터) → 비행 중 20% 에서 기체 귀환 →
+  link     1. 통신 악화·두절: drone-01 만 통신 장비 이상(통신 거리 200m). 링크 품질이 거리에 따라 빠르게 떨어져
+              (120m 부터 악화) 30% 미만이 3초 이어지면 끊기기 전에 기체 귀환(RTL) → 미들웨어가 알아채(목표 미도달
+              WAYPOINT_TIMEOUT, 끊겼으면 LINK_LOST) → 귀환·착륙. 다른 드론은 성공 (판정은 어느 드론이든 된다)
+  battery  2. 배터리 부족: drone-01 배터리 35%(빠르게 소모) → 우선순위 배정(부족한 드론에 가까운 섹터) → 비행 중 30% 미만에서 기체 귀환 →
               미들웨어는 목표에 못 가는 것으로 보고 timeout 처럼 처리(WAYPOINT_TIMEOUT → 귀환 → 홈 착륙) →
               못 끝낸 섹터를 완충 드론에 재배정 → 성공
   timeout  3. 웨이포인트 미도달: drone-02 가 웨이포인트에 60초 안에 못 감(WAYPOINT_TIMEOUT) → 귀환 → 홈 착륙 →
@@ -54,8 +55,9 @@ TYPE_KO = {"takeoff": "이륙", "goto": "이동", "land": "착륙", "return_home
 SCENARIOS = {
     "normal": ("0. 정상 운용",
                "장애 없이 배정 규칙대로(배터리 같으면 drone-01 가까운 섹터) 두 드론이 각자 섹터를 끝까지 수색 → 홈 착륙"),
-    "link": ("1. 통신 두절",
-             "먼 섹터 드론의 링크가 거리에 따라 악화 → 두절 → 기체 귀환 → 복구 → 귀환·착륙, 가까운 섹터 드론은 성공"),
+    "link": ("1. 통신 악화·두절",
+             "장애 드론의 링크 품질이 거리에 따라 떨어져 30% 미만 → 끊기기 전에 기체 귀환 → 미들웨어 처리 → "
+             "귀환·착륙, 다른 드론은 성공"),
     "battery": ("2. 배터리 부족",
                 "배터리 부족 드론에 가까운 섹터 → 비행 중 부족해 귀환(timeout 처럼 처리) → 홈 착륙 → 완충 드론에 재배정 → 성공"),
     "timeout": ("3. 웨이포인트 미도달",
@@ -68,8 +70,9 @@ STALL_DRONE = "drone-02"             # demo timeout 이 웨이포인트를 못 �
 TIE_ORDER = ("drone-01", "drone-02")  # 배터리가 비슷할 때 가까운 섹터부터 받는 순서 (mission-101 설명의 규칙)
 # 장애가 걸렸다는 기록 (정상 운용에 있으면 안 된다). fault_link_state 는 degraded·down 으로 바뀔 때만 센다
 FAULT_EFFECTS = ("fault_battery_low", "fault_battery_empty", "fault_goto_dropped", "fault_failsafe",
-                 "fault_takeoff_blocked")
-SETTING_FILES = ("mavlink_drone.parm", "dds_drone.parm", "drones.sitl.json")
+                 "fault_takeoff_blocked", "fault_link_low")
+# '지금 설정' 비교 대상: 속도 파라미터, 경로 설정, 시연 설정 표시(run_live.sh SIM_SETUP: 장애 값·기본 환경 모델)
+SETTING_FILES = ("mavlink_drone.parm", "dds_drone.parm", "drones.sitl.json", "sim_setup.txt")
 
 
 def num(x):
@@ -398,16 +401,19 @@ def record_run(path, name, since, until, ok):
         pass
 
 
-def follow(path, since, timeout_s, out=print, scenario=None, judge_since=None):
+def follow(path, since, timeout_s, out=print, scenario=None, judge_since=None, plan_wait_s=PLAN_WAIT_S):
     """path 를 since 부터 따라가며 진행을 보여 주고 판정한다. 통과면 True.
 
     scenario 를 주면 끝난 뒤 그 장애 시나리오 기대대로 판정한다 (judge_since 부터의 기록으로. 재배정처럼 명령을
     두 번 할 때 앞 명령까지 함께 본다). run_live 기록이면 판정 구간을 demos.jsonl 에 남긴다 (--report 용).
+    plan_wait_s: 계획이 들어오기를 기다리는 시간. 웹 관제 화면에서 사람이 명령을 넣을 때는 길게 준다.
     """
     run = Run(since=since)
     offset, started, plan_seen_at = 0, time.time(), None
     interrupted = False
     out(f"임무 진행 확인: {path}")
+    if plan_wait_s > PLAN_WAIT_S:
+        out(f"  (명령을 보내면 여기에 진행이 나온다. 최대 {plan_wait_s / 60:g}분 기다린다)")
     try:
         while True:
             events, offset = read_events(path, offset)
@@ -419,8 +425,8 @@ def follow(path, since, timeout_s, out=print, scenario=None, judge_since=None):
             if run.finished():
                 break
             waited = time.time() - started
-            if not run.accepted and waited > PLAN_WAIT_S and (not run.rejections or
-                                                               time.time() - (plan_seen_at or started) > PLAN_WAIT_S):
+            if not run.accepted and waited > plan_wait_s and (not run.rejections or
+                                                              time.time() - (plan_seen_at or started) > PLAN_WAIT_S):
                 break
             if waited > timeout_s:
                 out(f"  {timeout_s:g}초가 지나 따라가기를 멈춘다 (비행은 계속된다)")
@@ -556,32 +562,49 @@ def _normal_checks(run, faults, add):
 
 
 def _link_checks(run, faults, add):
-    downs = sorted({e.get("drone") for e in faults
-                    if e.get("event") == "fault_link_state" and e.get("state_to") == "down" and e.get("drone")})
-    if not downs:
-        add(False, "어느 드론도 통신이 끊기지 않았다 (먼 섹터에서 330m 를 넘지 않았다) - 장애 시험이 안 됐다")
-    for drone in downs:
+    """통신 악화·두절: 링크 품질이 기준 미만이라 끊기기 전에 귀환했거나(fault_link_low), 끊겨 failsafe 귀환한 드론."""
+    lows = {e.get("drone") for e in faults if e.get("event") == "fault_link_low" and e.get("sent") and e.get("drone")}
+    downs = {e.get("drone") for e in faults
+             if e.get("event") == "fault_link_state" and e.get("state_to") == "down" and e.get("drone")}
+    hit = sorted(lows | downs)
+    if not hit:
+        add(False, "어느 드론도 링크 품질이 귀환 기준 아래로 내려가지 않았다 (먼 섹터까지 못 갔거나 링크 장애가 "
+                   "안 걸렸다) - 장애 시험이 안 됐다")
+    for drone in hit:
         task = run.first_task_of(drone)
-        down = _faults_of(faults, drone, "fault_link_state")
-        degraded = any(e.get("state_to") == "degraded" for e in down)
-        cut = next(e for e in down if e.get("state_to") == "down")
-        rtl = any(e.get("sent") for e in _faults_of(faults, drone, "fault_failsafe"))
-        add(True, f"{drone}{_where(run, task)} 장애: " + ("링크 악화 → " if degraded else "")
-            + (f"{num(round(cut['distance_m']))}m 에서 " if isinstance(cut.get("distance_m"), (int, float)) else "")
-            + "두절" + (" → 기체 failsafe 귀환(RTL)" if rtl else " (기체 failsafe 기록 없음)"))
+        states = _faults_of(faults, drone, "fault_link_state")
+        degraded = next((e for e in states if e.get("state_to") == "degraded"), None)
+        cut = next((e for e in states if e.get("state_to") == "down"), None)
+        low = next((e for e in _faults_of(faults, drone, "fault_link_low") if e.get("sent")), None)
+        story = f"{drone}{_where(run, task)} 장애: "
+        if degraded is not None and isinstance(degraded.get("distance_m"), (int, float)):
+            story += f"{num(round(degraded['distance_m']))}m 부터 링크 악화 → "
+        if low is not None:
+            story += (f"품질 {num(low.get('pct'))}% (기준 {num(low.get('threshold_pct'))}% 미만 "
+                      f"{num(low.get('hold_s'))}초) → 끊기기 전에 기체 귀환(RTL)")
+            if isinstance(low.get("home_distance_m"), (int, float)):
+                story += f" (홈에서 {num(round(low['home_distance_m']))}m)"
+        else:
+            rtl = any(e.get("sent") for e in _faults_of(faults, drone, "fault_failsafe"))
+            story += ((f"{num(round(cut['distance_m']))}m 에서 " if isinstance(cut.get("distance_m"), (int, float))
+                       else "") + "두절" + (" → 기체 failsafe 귀환(RTL)" if rtl else " (기체 failsafe 기록 없음)"))
+        add(True, story)
         seen = run.link.get(drone) or {}
         root = Run.root_failure(task)
-        noticed = seen.get("lost") or (root is not None and root[2] == "LINK_LOST")
-        add(noticed, f"{drone} 미들웨어가 두절을 알아챔 (LINK_LOST)" if noticed
-            else f"{drone} 미들웨어가 두절을 알아채지 못했다 (link_lost 기록 없음)")
-        restored = seen.get("restored") or []
-        add(restored, f"{drone} 통신 복구 ({num(restored[0])}초 두절)" if restored
-            else f"{drone} 통신이 복구되지 않았다 (link_restored 기록 없음)")
-        home = seen.get("recovery") in ("landed", "already_on_ground")
-        add(home, f"{drone} 홈으로 귀환 후 착륙 (두절 처리 끝: {seen.get('recovery')}"
-            + (f", 귀환 {seen.get('return_leg')}" if seen.get("return_leg") else "") + ")" if home
-            else f"{drone} 귀환·착륙 기록이 없다 (두절 처리 끝: {seen.get('recovery')})")
-    _others_ok(run, set(downs), add)
+        code = root[2] if root is not None else None
+        if seen.get("lost") or code == "LINK_LOST":
+            add(True, f"{drone} 미들웨어가 두절을 알아챔 (LINK_LOST)")
+            restored = seen.get("restored") or []
+            add(restored, f"{drone} 통신 복구 ({num(restored[0])}초 두절)" if restored
+                else f"{drone} 통신이 복구되지 않았다 (link_restored 기록 없음)")
+            home = seen.get("recovery") in ("landed", "already_on_ground")
+            add(home, f"{drone} 홈으로 귀환 후 착륙 (두절 처리 끝: {seen.get('recovery')}"
+                + (f", 귀환 {seen.get('return_leg')}" if seen.get("return_leg") else "") + ")" if home
+                else f"{drone} 귀환·착륙 기록이 없다 (두절 처리 끝: {seen.get('recovery')})")
+        else:
+            _timed_out_check(run, drone, add, "기체가 귀환해 목표로 안 감")
+            _returned_check(run, drone, add)
+    _others_ok(run, set(hit), add)
 
 
 def _battery_checks(run, faults, add):
@@ -590,7 +613,7 @@ def _battery_checks(run, faults, add):
     p = (started[-1].get("params") or {}) if started else {}
     ok = bool(started) and p.get("rtl_pct") is not None
     add(ok, f"{low} 장애: 배터리 {num(started[-1].get('start_pct', p.get('from_pct')))}% 로 시작, 비행 중 줄어 "
-            f"{num(p.get('rtl_pct'))}% 이하면 귀환" if ok
+            f"{num(p.get('rtl_pct'))}% 미만이면 귀환" if ok
         else f"{low} 배터리 부족 장애 기록이 없다 - 장애 시험이 안 됐다")
     mine = run.first_task_of(low)
     others = [task for task in run.first_tasks() if task["drone"] != low]
@@ -606,7 +629,7 @@ def _battery_checks(run, faults, add):
     add(sent, f"{low} 배터리 {num(sent[0].get('pct'))}% → 기체 배터리 failsafe 귀환(RTL)"
               + (f" (홈에서 {num(round(sent[0]['home_distance_m']))}m)"
                  if isinstance(sent[0].get("home_distance_m"), (int, float)) else "") if sent
-        else f"{low} 배터리 부족 귀환(RTL)이 일어나지 않았다 (비행 중 기준 이하로 안 내려갔다)")
+        else f"{low} 배터리 부족 귀환(RTL)이 일어나지 않았다 (비행 중 기준 미만으로 안 내려갔다)")
     _timed_out_check(run, low, add, "timeout 처럼 처리")
     _returned_check(run, low, add)
     _others_ok(run, {low}, add)
@@ -700,12 +723,14 @@ def check_scenario(path, name, since=None, out=print):
 # ------------------------------------------------------------------ 검증 현황 (--report)
 
 def read_setting(path):
-    """설정 파일을 비교할 수 있는 값으로: parm = {이름: 값}, json = dict (개발 환경 경로는 뺀다). 없으면 None."""
+    """설정 파일을 비교할 수 있는 값으로: parm = {이름: 값}, json = dict (개발 환경 경로는 뺀다), txt = 한 줄. 없으면 None."""
     try:
         with open(path, encoding="utf-8") as f:
             text = f.read()
     except (OSError, TypeError):
         return None
+    if path.endswith(".txt"):
+        return text.strip() or None
     if path.endswith(".json"):
         try:
             data = json.loads(text)
@@ -731,11 +756,25 @@ def current_settings():
                  if os.path.isfile(os.path.join(d, "mavlink_drone.parm"))), None)
     return {"mavlink_drone.parm": read_setting(os.path.join(conf, "mavlink_drone.parm")) if conf else None,
             "dds_drone.parm": read_setting(os.path.join(conf, "dds_drone.parm")) if conf else None,
-            "drones.sitl.json": read_setting(os.path.join(BASE, "scenarios", "drones.sitl.json"))}
+            "drones.sitl.json": read_setting(os.path.join(BASE, "scenarios", "drones.sitl.json")),
+            "sim_setup.txt": current_sim_setup()}
+
+
+def current_sim_setup():
+    """run_live.sh 의 SIM_SETUP (장애 값·기본 환경 모델 표시). 못 찾으면 None."""
+    for path in (os.path.join(HERE, "run_live.sh"), os.path.join(BASE, "scripts", "run_live.sh")):
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith('SIM_SETUP="'):
+                        return line.strip()[len('SIM_SETUP="'):-1].strip() or None
+        except OSError:
+            continue
+    return None
 
 
 def same_settings(folder, current):
-    """기록 폴더에 남은 설정 3개가 지금 설정과 모두 같으면 True (하나라도 없으면 False)."""
+    """기록 폴더에 남은 설정(속도·경로 파일, 시연 설정 표시)이 지금 설정과 모두 같으면 True (하나라도 없으면 False)."""
     for name in SETTING_FILES:
         saved = read_setting(os.path.join(folder, name))
         if saved is None or current.get(name) is None or saved != current[name]:
@@ -769,7 +808,8 @@ def report(root=LOG_ROOT, out=print, current=None):
     found = collect(root, current)
     passed, todo = 0, []
     out(f"정상 운용 + 장애 시나리오 3개 검증 현황 (기록 {root})")
-    out("  '지금 설정' = 기록 폴더에 남은 속도·경로 설정(mavlink_drone.parm, dds_drone.parm, drones.sitl.json)이 지금과 같다")
+    out("  '지금 설정' = 기록 폴더에 남은 속도·경로 설정(mavlink_drone.parm, dds_drone.parm, drones.sitl.json)과 "
+        "시연 설정(sim_setup.txt: 장애 값·배터리/링크 모델)이 지금과 같다")
     for name, (title, story) in SCENARIOS.items():
         runs = sorted(found[name], key=lambda r: r[0])
         now_runs = [r for r in runs if r[3]]
@@ -899,7 +939,7 @@ def selftest():
 
     def flight(assign, clock, outcome=None, attempt=1, returned=True):
         """명령 하나의 가짜 기록 (2026-11 실제 기록과 같은 모양). assign = [(드론, 섹터, 홈에서 섹터 중심 m)],
-        outcome = {드론: 'link' | 'battery' | 'stall'}. (미들웨어 이벤트, 장애 기록)"""
+        outcome = {드론: 'link'(끊김) | 'linklow'(품질 30% 미만 귀환) | 'battery' | 'stall'}. (미들웨어 이벤트, 장애 기록)"""
         evs, fevs, tasks, groups = [], [], [], []
         for n, (drone, area, reach) in enumerate(assign, 1):
             tid = f"task-{clock}-{n}-{drone}"
@@ -939,12 +979,17 @@ def selftest():
                         {"event": "link_restored", "logged_at": at(clock + 1), "drone_id": drone, "outage_s": 8.0},
                         {"event": "link_recovery_finished", "logged_at": at(clock + 2), "drone_id": drone,
                          "outcome": "landed", "return_leg": "reached"}]
+            if kind == "linklow":
+                fevs += [{**mark, "event": "fault_link_state", "state_from": "ok", "state_to": "degraded",
+                          "distance_m": 275.4, "link_quality_pct": 40.1},
+                         {**mark, "event": "fault_link_low", "pct": 29.6, "threshold_pct": 30.0, "hold_s": 3.0,
+                          "sent": True, "mode": "rtl", "home_distance_m": 338.1}]
             if kind == "battery":
-                fevs.append({**mark, "event": "fault_battery_low", "pct": 20.0, "sent": True, "mode": "rtl",
-                             "home_distance_m": 160.2})
+                fevs.append({**mark, "event": "fault_battery_low", "pct": 29.9, "threshold_pct": 30.0, "sent": True,
+                             "mode": "rtl", "home_distance_m": 160.2})
             if kind == "stall":
                 fevs.append({**mark, "event": "fault_goto_dropped", "reason": "stall", "dropped": 1, "count": 1})
-            if kind in ("battery", "stall"):
+            if kind in ("battery", "stall", "linklow"):
                 evs.append({"event": "timeout_return_finished", "logged_at": at(clock + 1), "drone_id": drone,
                             "return_leg": "reached", "outcome": "landed"} if returned else
                            {"event": "emergency_stop", "logged_at": at(clock + 1), "drone_id": drone, "landed": True})
@@ -962,21 +1007,29 @@ def selftest():
 
     south_north = [("drone-01", "sector-0-0", 159), ("drone-02", "sector-1-1", 336)]
 
+    evs, fevs = flight(south_north, 100, outcome={"drone-02": "linklow"})
+    ok, lines = scenario_verdict(fed(evs), fevs, "link")
+    check("1 통신 악화: 북 드론 275m 부터 악화 → 품질 30% 미만 3초 → 끊기기 전 귀환 → WAYPOINT_TIMEOUT → 귀환·착륙, "
+          "남 드론 성공이면 통과",
+          ok and any("275m 부터 링크 악화" in s and "끊기기 전에 기체 귀환" in s for s in lines)
+          and any("홈으로 귀환 후 착륙" in s for s in lines))
     evs, fevs = flight(south_north, 100, outcome={"drone-02": "link"})
     ok, lines = scenario_verdict(fed(evs), fevs, "link")
-    check("1 통신 두절: 북 드론 악화 → 330m 두절 → RTL → LINK_LOST → 복구 → 귀환·착륙, 남 드론 성공이면 통과",
+    check("1 통신 두절(끊긴 경우): 330m 두절 → RTL → LINK_LOST → 복구 → 귀환·착륙이어도 통과",
           ok and any("330m 에서 두절" in s for s in lines) and any("8초 두절" in s for s in lines))
     evs, _ = flight(south_north, 100)
     ok, lines = scenario_verdict(fed(evs), [], "link")
-    check("1 통신 두절: 아무 드론도 안 끊기면 장애 시험이 안 된 것 → 실패", not ok and any("장애 시험이 안 됐다" in s for s in lines))
+    check("1 통신 악화: 아무 드론도 기준 아래로 안 내려가면 장애 시험이 안 된 것 → 실패",
+          not ok and any("장애 시험이 안 됐다" in s for s in lines))
 
     low = [{"event": "fault_started", "logged_at": at(99), "drone": "drone-01", "identities": ["drone-01"],
-            "kind": "battery", "start_pct": 40.0,
-            "params": {"pct": 0.0, "from_pct": 40.0, "ramp_s": 0.0, "drain_s": 140.0, "rtl_pct": 20.0}}]
+            "kind": "battery", "start_pct": 35.0,
+            "params": {"pct": 35.0, "from_pct": None, "ramp_s": 0.0, "drain_s": 0.0, "rtl_pct": 30.0}}]
     first, fevs = flight(south_north, 100, outcome={"drone-01": "battery"})
     ok, lines = scenario_verdict(fed(first), low + fevs, "battery-1")
-    check("2 배터리 부족 1단계: 40% 드론에 가까운 섹터 → 20% 귀환 → WAYPOINT_TIMEOUT → 귀환 착륙, 완충 드론 성공",
+    check("2 배터리 부족 1단계: 35% 드론에 가까운 섹터 → 30% 미만 귀환 → WAYPOINT_TIMEOUT → 귀환 착륙, 완충 드론 성공",
           ok and any("우선순위 배정" in s and "159m" in s for s in lines)
+          and any("35% 로 시작" in s and "30% 미만이면 귀환" in s for s in lines)
           and any("timeout 처럼 처리" in s for s in lines))
     second, _ = flight([("drone-02", "sector-0-0", 159)], 400, attempt=2)
     ok, lines = scenario_verdict(fed(first, second), low + fevs, "battery")
@@ -1026,12 +1079,14 @@ def selftest():
 
     with tempfile.TemporaryDirectory() as root:
         current = {"mavlink_drone.parm": {"WPNAV_SPEED": 1800.0}, "dds_drone.parm": {"WP_SPD": 10.0},
-                   "drones.sitl.json": {"waypoints": {"max_leg_m": 130}}}
+                   "drones.sitl.json": {"waypoints": {"max_leg_m": 130}}, "sim_setup.txt": "시연 v2"}
 
-        def settings(folder, speed):
+        def settings(folder, speed, setup="시연 v2"):
             write(folder, "mavlink_drone.parm", f"# 시험\nWPNAV_SPEED {speed}\n")
             write(folder, "dds_drone.parm", "WP_SPD 10.0\n")
             write(folder, "drones.sitl.json", json.dumps({"simulation_app_path": "/x", "waypoints": {"max_leg_m": 130}}))
+            if setup is not None:
+                write(folder, "sim_setup.txt", setup + "\n")
 
         new = os.path.join(root, "live_20261117_210000")
         evs, fevs = flight(south_north, 100, outcome={"drone-02": "link"})
@@ -1051,12 +1106,21 @@ def selftest():
         write(old, "demos.jsonl", [{"scenario": "battery", "since": 1_800_000_000 + 90,
                                     "until": 1_800_000_000 + 900, "passed": True}])
         settings(old, 1440)
+        before_model = os.path.join(root, "live_20261117_120000")     # 속도는 같지만 모델·장애 값을 바꾸기 전 기록
+        first, fevs = flight(south_north, 100, outcome={"drone-02": "stall"})
+        second, _ = flight([("drone-01", "sector-1-1", 336)], 400, attempt=2)
+        write(before_model, "mission-events.jsonl", first + second)
+        write(before_model, "fault-events.jsonl", fevs)
+        write(before_model, "demos.jsonl", [{"scenario": "timeout", "since": 1_800_000_000 + 90,
+                                             "until": 1_800_000_000 + 900, "passed": True}])
+        settings(before_model, 1800, setup=None)
         lines = []
         code = report(root, out=lines.append, current=current)
         text = "\n".join(lines)
-        check("현황: 지금 설정으로 통과한 것(0 정상 운용, 1 통신 두절)만 센다", "지금 설정으로 통과: 2/4" in text and code == 1)
-        check("현황: 예전 설정 기록(속도가 다른 배터리)은 통과로 안 센다", "지금 설정 기록 없음 (예전 설정: 통과" in text)
-        check("현황: 기록이 없는 시나리오는 확인 명령을 알려 준다", "run_live.sh demo timeout" in text)
+        check("현황: 지금 설정으로 통과한 것(0 정상 운용, 1 통신 악화·두절)만 센다", "지금 설정으로 통과: 2/4" in text and code == 1)
+        check("현황: 예전 설정 기록(속도가 다른 배터리, 시연 설정 표시가 없는 미도달)은 통과로 안 센다",
+              text.count("지금 설정 기록 없음 (예전 설정: 통과") == 2)
+        check("현황: 지금 설정으로 통과하지 않은 시나리오는 확인 명령을 알려 준다", "run_live.sh demo timeout" in text)
 
     with tempfile.TemporaryDirectory() as folder:
         busy = os.path.join(folder, "mission-events.jsonl")
@@ -1083,6 +1147,8 @@ def main(argv=None):
     parser.add_argument("--judge-since", type=float, default=None,
                         help="--follow --scenario 판정을 이 시각부터의 기록으로 한다 (재배정 2단계에서 1단계까지 함께)")
     parser.add_argument("--timeout", type=float, default=1200.0, help="따라가는 최대 시간 초 (기본 1200)")
+    parser.add_argument("--plan-wait", type=float, default=PLAN_WAIT_S,
+                        help=f"--follow 에서 계획을 기다리는 초 (기본 {PLAN_WAIT_S:g}. 웹 관제 화면에서 명령할 때는 길게)")
     parser.add_argument("--scenario", choices=list(SCENARIOS) + list(STAGES),
                         help="시나리오 기대대로 판정 (normal / link / battery / timeout. --follow 와 함께도 된다)")
     parser.add_argument("--report", action="store_true", help="정상 운용·장애 시나리오 3개가 지금 설정으로 검증됐는지 현황")
@@ -1104,7 +1170,7 @@ def main(argv=None):
         return 1
     if args.follow:
         ok = follow(path, args.since if args.since is not None else time.time() - 1.0, args.timeout,
-                    scenario=args.scenario, judge_since=args.judge_since)
+                    scenario=args.scenario, judge_since=args.judge_since, plan_wait_s=args.plan_wait)
     elif args.scenario:
         ok = check_scenario(path, args.scenario, since=args.since)
     else:

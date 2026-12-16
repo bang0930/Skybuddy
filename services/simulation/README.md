@@ -17,6 +17,8 @@ AP_DDS(ROS 2)로 제어**하면서 각각 탐색 임무를 수행시키고 KPI�
 
 처음 보신다면 이 순서를 권합니다.
 
+0. **`docs/technical-report.md`** — 시뮬레이션 파트 최종 기술 문서. 구성, 환경·SITL 연동, 데이터 수집 방식,
+   스크립트, KPI 측정 방법과 결과(통합 지휘 적용 전후 비교)를 한 문서에 정리했습니다.
 1. **`INTERFACE.md`** — 미들웨어/LLM과의 접점. 텔레메트리 스키마, 제어 인터페이스,
    반드시 알아야 할 제약사항. **가장 중요한 문서입니다.**
 2. **`app/drone_interface.py`** — 모든 어댑터가 지켜야 하는 계약(`DroneInterface`)과
@@ -56,6 +58,10 @@ scripts/
   minimap.py             섹터·드론 위치 미니맵 (브라우저, AirSim 위에 작은 창으로 띄움. 영상용)
   run_live.sh            한 번에 띄우기 (미들웨어 + LLM 오케스트레이터 + AirSim 표시 + 미니맵),
                          say 로 자연어 명령, demo normal|link|battery|timeout 로 정상 운용·장애 시나리오 3개
+  baseline_run.py        통합 지휘 적용 전(드론별 개별 운용) 비교 실행: 같은 경로·같은 장애, 감지·재배정 없음
+  baseline.sh            baseline_run.py 실행 (run_live 는 끈 상태, SITL 은 켠 상태)
+  rejudge.py             판정 도구가 먼저 멈춘 실행을 같은 기준으로 전체 기록에서 다시 판정
+  kpi_report.py          실행 기록 -> KPI·전후 비교·위치 정확도(AirSim 참값 대비)·데이터 품질 (kpi/ 에 md·csv)
 scenarios/
   README.md              섹터 정의, 정상 운용·장애 시나리오 3개, AirSim 화면 표시
   missions/              mission-101 (산악맵 2x2 섹터. 정상 운용·장애 시나리오 3개 모두 이 임무)
@@ -68,7 +74,9 @@ config/
                          drone2 와 실제 속도가 같게 맞춘 값, INTERFACE.md 3-2), 기수 고정 WP_YAW_BEHAVIOR 0
 samples/                 실제 실행 결과 예시 CSV
 docs/
-  engineering-notes.md   환경 구축 절차와 알려진 함정
+  technical-report.md    최종 기술 문서 (구성·SITL 연동·데이터 수집·스크립트·KPI 결과)
+  setup-guide.md         처음 보는 사람용 환경 구성·실행 순서·함정 표
+  engineering-notes.md   환경 구축 절차와 알려진 함정 (작업하며 쌓은 원본 기록)
 ```
 
 환경을 처음부터 구축하는 1회성 스크립트는 넣지 않았습니다.
@@ -158,11 +166,15 @@ SITL은 배터리가 항상 100%이고 통신도 끊기지 않으므로, 장애�
 값은 텔레메트리 샘플마다(약 4Hz) 이어서 바뀌고 미들웨어가 받는 경로 그대로 들어갑니다.
 미들웨어 서버를 띄운 채 다른 터미널에서 겁니다. 값과 규칙은 `INTERFACE.md` 2-9에 있습니다.
 
+`run_live.sh` 는 기본 환경 모델(`SKYBUDDY_SIM_MODEL=1`)도 켭니다. 장애가 없어도 배터리는 비행 중 분당 4%씩 줄고,
+링크 품질은 홈에서 멀어질수록 아주 천천히 낮아집니다(400m 80%). 상용 기준으로 배터리 30% 미만, 링크 품질 30% 미만
+3초면 귀환합니다(근거는 `INTERFACE.md`).
+
 ```bash
-python3 scripts/fault.py link drone-02 range --degraded-m 250 --down-m 330
-                                                          # 거리에 따라 링크 품질 100→0, 악화 → 두절 → 기체 RTL
-python3 scripts/fault.py battery drone-01 0 --from 40 --drain 140 --rtl-at 20
-                                                          # 40% 에서 비행 중 줄다가 20% 에서 기체 배터리 failsafe RTL
+python3 scripts/fault.py link drone-01 range --degraded-m 120 --down-m 200 --rtl-below 30
+                                                          # 통신 거리 축소: 품질 100→0(200m), 30% 미만 3초면 끊기기 전 RTL
+python3 scripts/fault.py battery drone-01 0 --from 35 --drain 315 --rtl-at 30
+                                                          # 35% 에서 빠르게 줄어 비행 45초에 30% 미만 → 기체 RTL
 python3 scripts/fault.py stall drone-02 --after-takeoff 20 # 다음 goto 1번 무시 → WAYPOINT_TIMEOUT
 python3 scripts/fault.py stream --every 4                 # 미들웨어에 넘긴 텔레메트리 (배터리·링크 품질)
 python3 scripts/fault.py status
@@ -178,8 +190,8 @@ python3 scripts/fault.py clear
 | # | 시나리오 | 흐름 | 명령 |
 |---|---|---|---|
 | 0 | 정상 운용 (기준) | 장애 없음 → drone-01 남·drone-02 북 끝까지 수색(이동 7/7) → 둘 다 홈 착륙. 통신 두절·미도달·비상 정지 없음 | `run_live.sh demo normal` |
-| 1 | 통신 두절 | 북으로 간 drone-02 링크가 250m 부터 악화, 330m 에서 두절 → 기체 귀환(RTL) → 미들웨어 `LINK_LOST` → 복구 → 귀환·착륙. drone-01 은 성공 | `run_live.sh demo link` |
-| 2 | 배터리 부족 | drone-01 40%·drone-02 100% → LLM 이 drone-01 에 가까운 남 → 비행 중 20% 에서 기체 귀환 → 미들웨어가 timeout 처럼 처리(`WAYPOINT_TIMEOUT` → 귀환 → 홈 착륙) → "못 끝낸 섹터 다시" → drone-02 가 남 수색 | `run_live.sh demo battery` |
+| 1 | 통신 악화·두절 | drone-01 만 통신 장비 이상(통신 거리 200m). 남으로 간 drone-01 링크가 120m 부터 악화, 140m 에서 품질 30% 미만 → 3초 뒤 끊기기 전에 기체 귀환(RTL) → 미들웨어 `WAYPOINT_TIMEOUT` → 귀환·착륙. drone-02 는 정상 수색 | `run_live.sh demo link` |
+| 2 | 배터리 부족 | drone-01 만 배터리 이상 35%·drone-02 100% → LLM 이 drone-01 에 가까운 남 → 빠르게 줄어 비행 약 45초에 30% 미만 → 기체 귀환 → 미들웨어가 timeout 처럼 처리(`WAYPOINT_TIMEOUT` → 귀환 → 홈 착륙) → "못 끝낸 섹터 다시" → drone-02 가 남 수색 | `run_live.sh demo battery` |
 | 3 | 웨이포인트 미도달 | drone-02 가 북 섹터 입구에서 웨이포인트를 못 받음 → 60초 뒤 `WAYPOINT_TIMEOUT` → 귀환 → 홈 착륙 → "못 끝낸 섹터 다시" → drone-01 이 북 수색 | `run_live.sh demo timeout` |
 
 ```bash
@@ -193,7 +205,7 @@ python3 scripts/mission_check.py --report # 4개가 지금 설정으로 검증�
 남으므로 장애 시나리오마다 AirSim·SITL·`run_live.sh` 를 다시 켭니다 (`demo` 가 먼저 확인합니다). 정상 운용은 실패한
 드론이 없어서 끝나고 바로 장애 시나리오 하나를 이어서 할 수 있습니다 (시연: 정상 → 장애).
 
-**미들웨어 변경 (이 PR 에 함께)**: `services/middleware/app/runtime/dispatcher.py` 에서 `WAYPOINT_TIMEOUT` 이고
+**미들웨어 변경 (PR #50 에서 함께 반영)**: `services/middleware/app/runtime/dispatcher.py` 에서 `WAYPOINT_TIMEOUT` 이고
 텔레메트리가 들어오면(기체와 통신은 되는데 그 구간을 못 간 경우) 그 자리에 내리지 않고 작업의 귀환 구간(`goto(home)`)을
 보낸 뒤 착륙합니다(`timeout_return_finished` 기록). 시나리오 2·3 의 "return 시키고" 부분입니다. 텔레메트리가 없거나
 귀환 구간 자체가 시간 초과면 예전처럼 그 자리 비상 착륙입니다. 시험: `services/middleware/tests/test_timeout_return.py`.
@@ -231,11 +243,33 @@ AirSim API 호출도 줄였습니다.
 미니맵(`scripts/minimap.py`)은 섹터(서·북·남·동)·지그재그 경로·드론 위치와 고도·배터리·링크를 보여 주고,
 Windows에서는 화면 오른쪽 아래(숨긴 작은 창 3 자리)에 항상 위로 저절로 붙습니다. 자세한 것은 `scenarios/README.md`.
 
+## KPI 분석과 통합 지휘 적용 전후 비교 (13~14주차)
+
+적용 전은 드론마다 따로 짠 스크립트가 각자 섹터를 나는 운용입니다. 경로·장애 값·환경 모델·웨이포인트 제한 시간은
+적용 후 실행 기록에서 그대로 가져오고, 장애 감지·귀환 명령·재배정만 뺍니다(기체 자체 귀환은 그대로).
+
+```bash
+bash scripts/run_live.sh demo battery              # 적용 후 (판정 '검증 현황'이 나온 뒤 끈다)
+bash scripts/baseline.sh battery                   # 적용 전 (run_live 는 끈 상태)
+python3 scripts/rejudge.py <logs/live_...>         # 판정 도구가 먼저 멈춘 실행만: 전체 기록으로 다시 판정
+python3 scripts/kpi_report.py --setup 2026-11-18b  # kpi/kpi_report.md + CSV (같은 설정 이름끼리 전후 비교)
+python3 scripts/kpi_report.py --selftest           # 답을 아는 가짜 기록으로 계산식 점검
+```
+
+2026-12-01 결과 요약 (자세한 값과 계산 방법은 `docs/technical-report.md` 6장):
+
+- 장애 섹터 수색 완료: 적용 전 0/4 → 적용 후 3/3 (배터리 부족·웨이포인트 미도달)
+- 웨이포인트 미도달 드론 착륙: 적용 전 304.5초(3분 관측 뒤 실험 종료 귀환) → 적용 후 125.7초
+- 정상 운용 커버리지는 전후 모두 99.9% (같은 경로·같은 조건 비교 확인)
+- 미들웨어가 받은 위치와 AirSim 참값의 정지 중 수평 오차 중앙값: drone-01 0.01~0.02m, drone-02 0.04~0.35m
+
+AP_DDS 의 GPS 두 필드(`gps_fix_type`, `gps_eph`)는 AirSim 에서 늘 비어 있습니다. AirSim GPS 가 정상 판정을 받지
+못해 AP_DDS 가 GPS 메시지를 보내지 않는 환경 한계입니다(`INTERFACE.md` 2-2).
+
 ## 다음 작업
 
+- 장애 감지를 웨이포인트 시간 초과 대신 이미 들어오는 배터리·링크 값으로 앞당기기 (지금은 장애 뒤 45~60초)
+- 재배정 드론이 장애 드론이 멈춘 지점부터 이어서 수색 (지금은 섹터 처음부터라 중복 탐색이 생김)
 - 실패한 섹터 자동 재배정 (지금은 사용자가 LLM 에 "못 끝낸 섹터 다시"라고 말함)
 - `return_home()` 추가 (#24 의존 항목. 미들웨어는 그전까지 goto(home)으로 대체)
-- 정식 FakeDrone (#24 의존 항목)
-- GPS 저하 값 주입
-- 탐색 구역 커버리지 지표 구현
 - 두 기체의 펌웨어 버전과 튜닝을 통일해 성능 비교 재측정

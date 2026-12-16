@@ -40,6 +40,7 @@ os.environ["SKYBUDDY_TELEMETRY_LOG"] = os.path.join(WORK, "stream.jsonl")
 os.environ["SKYBUDDY_FAULT_POLL_S"] = "0"        # 매 호출마다 제어 파일 확인 (기다리지 않게)
 os.environ.pop("SKYBUDDY_FAULT_INJECTION", None)
 os.environ.pop("MIDDLEWARE_DRONES_CONFIG", None)  # fault.py 가 기본 구성(drone-01/02)을 쓰게
+os.environ.pop("SKYBUDDY_SIM_MODEL", None)        # 기본 환경 모델은 꺼 두고, 모델 시험에서만 model=True 로 켠다
 
 import fault                                                            # noqa: E402
 from fault_injection import (FaultInjector, load_control, save_control,  # noqa: E402
@@ -341,34 +342,107 @@ def section_signals():
           status["empty"] and status["forced_landing_sent"] is True and status["drain_s"] == 100.0,
           json.dumps(status, ensure_ascii=False))
 
-    # 장애 시나리오 2: 배터리 부족 드론이 비행 중 기준 이하가 되면 기체 배터리 failsafe 로 귀환(RTL)
+    # 장애 시나리오 2: 배터리 부족 드론이 비행 중 기준 미만이 되면 기체 배터리 failsafe 로 귀환(RTL)
+    # 잔량만 정한 항목: 기본 환경 모델(분당 4%)에서 35% 로 시작, 30% 미만에서 귀환
+    # (run_live.sh demo battery 는 촬영용으로 --drain 을 줘 더 빠르게 줄인다. 귀환 규칙은 같다)
     # 텔레메트리 기록은 남기지 않는다 (아래 기록 점검이 drone-01 의 마지막 줄 = 위 0% 시험 값을 본다)
-    low = FaultInjector([MAV_CS], clock=clk, sleep=clk.sleep, poll_s=0, stream_log="")
+    low = FaultInjector([MAV_CS], clock=clk, sleep=clk.sleep, poll_s=0, stream_log="", model=True)
     low_modes = []
     low.set_failsafe_handler(low_modes.append)
     low.observe_position(*HOME)
     low.observe_armed(False)
-    save_control({"entries": [entry("battery", {"pct": 0.0, "from_pct": 40.0, "drain_s": 140.0, "rtl_pct": 20.0},
-                                    created=clk.t, eid="low-01")]})
+    save_control({"entries": [entry("battery", {"pct": 35.0, "rtl_pct": 30.0}, created=clk.t, eid="low-01")]})
 
     def low_sample():
         return low.deliver({"battery_remaining_pct": 100.0, "battery_voltage_v": 12.6,
                             "link_quality_pct": None})["battery_remaining_pct"]
 
-    check("배터리 부족 --from 40: 이륙 전부터 40% (LLM 이 계획 때 보는 값)", low_sample() == 40.0)
+    check("배터리 부족 35%: 이륙 전부터 35% (LLM 이 계획 때 보는 값)", low_sample() == 35.0)
+    clk.t += 60.0
+    check("지상(시동 꺼짐) 60초: 그대로 35%", low_sample() == 35.0)
     low.observe_armed(True)
     seen = []
-    for _ in range(16):                                   # 비행 80초 (5초마다)
+    for _ in range(17):                                   # 비행 85초 (5초마다)
         clk.t += 5.0
         seen.append(low_sample())
-    check("40% 에서 비행 70초에 20% -> 기체 배터리 failsafe 귀환(RTL)을 한 번만 보냄 (0% 강제 착륙 없음)",
-          low_modes == ["rtl"] and seen[13] == 20.0 and seen[-1] > 0, str((low_modes, seen)))
+    check("모델 속도(분당 4%): 비행 75초에 30.0%, 그때까지는 귀환 안 함 -> 80초 29.7% (30% 미만)에서 RTL 한 번",
+          seen[14] == 30.0 and seen[15] == 29.7 and low_modes == ["rtl"] and seen[-1] > 0, str((low_modes, seen)))
     sent = [e for e in events("fault_battery_low") if e.get("entry_id") == "low-01"]
-    check("배터리 부족 귀환이 기록됨 (sent, 잔량, 홈 거리)",
-          len(sent) == 1 and sent[0].get("sent") is True and sent[0].get("pct") == 20.0
-          and sent[0].get("home_distance_m") is not None, str(sent))
-    check("fault_status(): 귀환 기준 20%, 귀환 보냄",
-          low.status()["battery"]["rtl_pct"] == 20.0 and low.status()["battery"]["low_return_sent"] is True)
+    check("배터리 부족 귀환이 기록됨 (sent, 잔량, 기준, 홈 거리)",
+          len(sent) == 1 and sent[0].get("sent") is True and sent[0].get("pct") == 29.7
+          and sent[0].get("threshold_pct") == 30.0 and sent[0].get("home_distance_m") is not None, str(sent))
+    check("fault_status(): 귀환 기준 30%, 귀환 보냄",
+          low.status()["battery"]["rtl_pct"] == 30.0 and low.status()["battery"]["low_return_sent"] is True)
+    clear_all()
+    clk.t += 5.0
+    after_clear = low_sample()
+    check("배터리 장애를 풀어도 잔량이 되돌아가지 않고 같은 속도로 이어서 준다 (비행 90초 29.0%, 100% 로 튀지 않음)",
+          after_clear == 29.0, str(after_clear))
+    check("풀린 뒤에도 같은 비행에서 다시 귀환을 보내지 않음", low_modes == ["rtl"], str(low_modes))
+
+    # 기본 환경 모델 (run_live.sh 가 SKYBUDDY_SIM_MODEL=1 로 켠다): 장애가 없어도 배터리가 천천히 줄고,
+    # 링크 품질이 홈에서 멀어질수록 아주 천천히 낮아진다
+    base = FaultInjector(["ros2:ap"], drone_id="drone-02", clock=clk, sleep=clk.sleep, poll_s=0,
+                         stream_log="", model=True)
+    base_modes = []
+    base.set_failsafe_handler(base_modes.append)
+    base.observe_position(*HOME)
+    base.observe_armed(False)
+
+    def base_sample():
+        return base.deliver({"battery_remaining_pct": 100.0, "battery_voltage_v": 12.6, "link_quality_pct": None})
+
+    first = base_sample()
+    check("모델: 장애 없이 만충 100%, 홈에서 링크 품질 100", (first["battery_remaining_pct"],
+                                                    first["link_quality_pct"]) == (100.0, 100.0), str(first))
+    clk.t += 120.0
+    check("모델: 지상(시동 꺼짐) 2분은 그대로 100%", base_sample()["battery_remaining_pct"] == 100.0)
+    base.observe_armed(True)
+    clk.t += 150.0
+    base.observe_position(*offset(HOME[0], HOME[1], 400.0))
+    flying = base_sample()
+    check("모델: 비행 150초에 90% (분당 4%), 홈에서 400m 링크 품질 80% (2km 에서 0)",
+          (flying["battery_remaining_pct"], flying["link_quality_pct"]) == (90.0, 80.0), str(flying))
+    check("모델: 정상 비행에서는 귀환을 보내지 않음", base_modes == [], str(base_modes))
+    check("fault_status(): 모델 배터리·링크 기준 30% 가 보임",
+          base.status()["battery"]["rtl_pct"] == 30.0 and base.status()["link"]["rtl_below"] == 30.0,
+          json.dumps(base.status(), ensure_ascii=False)[:300])
+
+    # 장애 시나리오 1: 통신 거리가 줄어든 경우 (run_live.sh demo link 는 drone-01 에 120·200m 로 건다). 품질 30% 미만이 3초면 귀환
+    save_control({"entries": [entry("link", {"mode": "range", "degraded_m": 275.0, "down_m": 460.0,
+                                             "hysteresis_m": 10.0, "center": None, "rtl_below": 30.0,
+                                             "rtl_hold_s": 3.0}, target="drone-02", created=clk.t)]})
+    base.observe_position(*offset(HOME[0], HOME[1], 233.0))
+    south = base_sample()
+    check("통신 악화 환경: 남 섹터 끝(233m)은 품질 49.3%, 악화 아님 (drone-01 은 그대로 수색)",
+          south["link_quality_pct"] == 49.3 and base.link_state() == "ok", str(south["link_quality_pct"]))
+    base.observe_position(*offset(HOME[0], HOME[1], 300.0))
+    check("275m 를 넘으면 degraded (샘플이 드물게)", base.link_state() == "degraded")
+    base.observe_position(*offset(HOME[0], HOME[1], 330.0))
+    clk.t += 1.0
+    base.link_state()
+    clk.t += 2.0
+    base.link_state()
+    check("품질 28.3% (30% 미만) 2초까지는 귀환 안 함", base_modes == [], str(base_modes))
+    clk.t += 1.5
+    base.link_state()
+    check("30% 미만 3초가 넘으면 끊기기 전에 기체 귀환(RTL)을 한 번 보냄", base_modes == ["rtl"], str(base_modes))
+    clk.t += 5.0
+    base.link_state()
+    check("같은 비행에서는 다시 보내지 않음 (down 전이라 두절 failsafe 도 없음)", base_modes == ["rtl"], str(base_modes))
+    lows = [e for e in events("fault_link_low") if e.get("drone") == "drone-02"]
+    check("통신 악화 귀환이 기록됨 (sent, 품질, 기준 30%, 3초, 홈 거리)",
+          len(lows) == 1 and lows[0].get("sent") is True and lows[0].get("pct") == 28.3
+          and lows[0].get("threshold_pct") == 30.0 and lows[0].get("hold_s") == 3.0
+          and lows[0].get("home_distance_m") is not None, str(lows))
+    base.observe_armed(False)                     # 착륙
+    base.link_state()
+    base.observe_armed(True)                      # 다시 이륙하면 다시 본다
+    base.link_state()
+    clk.t += 4.0
+    base.link_state()
+    check("착륙(시동 꺼짐) 뒤 다시 날면 기준을 다시 본다", base_modes == ["rtl", "rtl"], str(base_modes))
+    clear_all()
 
     dds = injector(clk, identities=("ros2:ap",), drone_id="drone-02")
     dds.observe_position(*HOME)                           # 처음 관측한 위치가 링크 기준점(홈)
